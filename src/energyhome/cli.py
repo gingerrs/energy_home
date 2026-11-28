@@ -8,14 +8,14 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .domain import EnergyError, TariffError
+from .domain import EnergyError, Tariff, TariffError, tariff_from_config
 from .infra import cache_profile, configure_logging, log_call, timed
 
 logger = logging.getLogger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Define the report command and its input options."""
+    """Define the available commands and their options."""
     parser = argparse.ArgumentParser(
         prog='energyhome', description='Energy Consumption Analysis System EnergyHome'
     )
@@ -23,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         help='Logging level on stderr (default: INFO)')
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('gui', help='Open the report window')
     report = commands.add_parser('report', help='Summarize a meter CSV')
     report.add_argument('--input', required=True, help='Meter CSV path')
     report.add_argument('--tariff', default='single',
@@ -82,6 +83,18 @@ def _load_registry(path: Path) -> dict:
     return normalized
 
 
+def load_tariffs(path: Path | None = None) -> dict[str, Tariff]:
+    """Validate and load the tariff registry selected in the CLI or GUI."""
+    if path is None:
+        path = Path('config/tariffs.json')
+        if not path.exists():
+            path = Path('config/tariffs.demo.json')
+    if not path.is_file():
+        raise EnergyError(f'Config file not found: {path}')
+    registry = _load_registry(path)
+    return {key: tariff_from_config(key, registry) for key in registry}
+
+
 def _source_step(path: Path) -> int:
     metadata_path = path.with_suffix('.quality.json')
     if not metadata_path.exists():
@@ -103,16 +116,14 @@ def _source_step(path: Path) -> int:
 
 @timed
 @log_call
-def _render_report(input_path: Path, tariff_id: str, registry: dict,
+def _render_report(input_path: Path, tariff_id: str, tariffs: dict[str, Tariff],
                    date_from: str | None, date_to: str | None) -> str:
     from .analytics import build_annual_report
     from .dataio import SourceConfig, iter_meter_csv
-    from .domain import tariff_from_config
 
     begin, end = _parse_datetime(date_from), _parse_datetime(date_to)
     if begin is not None and end is not None and begin >= end:
         raise EnergyError('Invalid period: --from must precede --to')
-    tariffs = {key: tariff_from_config(key, registry) for key in registry}
     if tariff_id not in tariffs:
         raise TariffError(f'Unknown tariff configuration: {tariff_id}')
     other_id = 'two_zone' if tariff_id == 'single' else 'single'
@@ -125,21 +136,20 @@ def _render_report(input_path: Path, tariff_id: str, registry: dict,
         raise EnergyError('Input values or intervals exceed the supported numeric range') from error
 
 
+def load_report(path: Path, tariff_id: str, config_path: Path | None = None,
+                date_from: str | None = None, date_to: str | None = None) -> str:
+    """Load and summarize meter readings for the CLI and the report window."""
+    if not path.is_file():
+        raise EnergyError(f'Input CSV not found: {path}')
+    return _render_report(path, tariff_id, load_tariffs(config_path), date_from, date_to)
+
+
 def command_report(args: argparse.Namespace) -> int:
     """Print the report or one readable error, returning a process exit code."""
     try:
-        path = Path(args.input)
-        if not path.is_file():
-            raise EnergyError(f'Input CSV not found: {path}')
-        config_path = args.tariffs
-        if config_path is None:
-            config_path = Path('config/tariffs.json')
-            if not config_path.exists():
-                config_path = Path('config/tariffs.demo.json')
-        if not config_path.is_file():
-            raise EnergyError(f'Config file not found: {config_path}')
-        registry = _load_registry(config_path)
-        print(_render_report(path, args.tariff, registry, args.date_from, args.date_to))
+        report = load_report(Path(args.input), args.tariff, args.tariffs,
+                             args.date_from, args.date_to)
+        print(report)
         return 0
     except (EnergyError, ValueError, OSError) as error:
         logger.error('Error: %s', error)
@@ -154,4 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else 2
     configure_logging(args.log_level)
-    return command_report(args)
+    if args.command == 'report':
+        return command_report(args)
+    from .ui import launch_app
+
+    try:
+        launch_app()
+    except (EnergyError, ImportError) as error:
+        logger.error('Error: %s', error)
+        return 1
+    return 0
