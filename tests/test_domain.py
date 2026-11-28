@@ -221,17 +221,27 @@ class TestDomain(unittest.TestCase):
         house = House.from_dict(house_raw)
         restored_house = House.from_dict(house.to_dict())
         self.assertEqual(restored_house.house_id, 'demo-house-01')
-        self.assertEqual(restored_house.devices, house.devices)
+        self.assertEqual(restored_house.to_dict(), house_raw)
 
         tariffs_raw = json.loads(Path('config/tariffs.json').read_text(encoding='utf-8'))
         tariffs = tariffs_from_dict(tariffs_raw)
+        for tariff in tariffs_raw['tariffs'].values():
+            if 'zones' in tariff:
+                tariff['zones'].sort(key=lambda zone: zone['start_minute'])
+        self.assertEqual(tariffs_to_dict(tariffs), tariffs_raw)
         restored_tariffs = tariffs_from_dict(tariffs_to_dict(tariffs))
         self.assertEqual(set(restored_tariffs.keys()), {'single', 'two_zone', 'three_zone'})
 
         t0 = datetime(2026, 10, 5, 1, 0, tzinfo=timezone.utc)
         sched = Schedule([ScheduledRun('washer', t0, 60)], device_ids=['washer', 'router'])
-        restored_sched = Schedule.from_dict(sched.to_dict(device_ids=['washer', 'router']))
+        data = sched.to_dict()
+        self.assertEqual(data['device_ids'], ['router', 'washer'])
+        restored_sched = Schedule.from_dict(data)
         self.assertEqual(list(restored_sched), list(sched))
+        self.assertEqual(restored_sched.to_dict(), data)
+        self.assertEqual(Schedule(device_ids=['router']).to_dict()['device_ids'], ['router'])
+        with self.assertRaises(ValidationError):
+            sched.to_dict(device_ids=['router'])
 
         bad_version = house.to_dict()
         bad_version['schema_version'] = 99
@@ -242,3 +252,17 @@ class TestDomain(unittest.TestCase):
         bad_type['type'] = 'unknown_device'
         with self.assertRaises(ValidationError):
             Device.from_dict(bad_type)
+
+    def test_registry_metadata_is_preserved_and_version_is_an_integer(self) -> None:
+        house = json.loads(Path('config/house.json').read_text(encoding='utf-8'))
+        tariffs = json.loads(Path('config/tariffs.json').read_text(encoding='utf-8'))
+        tariffs['synthetic'] = False
+        restored = tariffs_to_dict(tariffs_from_dict(tariffs))
+        self.assertIs(restored['synthetic'], False)
+        self.assertEqual(restored['$schema'], tariffs['$schema'])
+        for version in (True, 1.0, 99):
+            with self.subTest(version=version):
+                with self.assertRaises(ValidationError):
+                    House.from_dict({**house, 'schema_version': version})
+                with self.assertRaises(ValidationError):
+                    tariffs_from_dict({**tariffs, 'schema_version': version})

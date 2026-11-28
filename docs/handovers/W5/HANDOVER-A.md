@@ -82,6 +82,9 @@ roundtrip_tariffs = tariffs_from_dict(tariffs_to_dict(tariffs))
 `synthetic: true`), узгоджений за стилем із наявним `config/tariffs.json`.
 `tariffs_from_dict` / `tariffs_to_dict` повністю сумісні з `config/tariffs.schema.json`
 та делегують валідацію записів у наявну `tariff_from_config`.
+`House.to_dict()` зберігає ознаку `synthetic`, якщо вона задана. Реєстр тарифів,
+прочитаний через `tariffs_from_dict`, зберігає `synthetic` і необов'язковий `$schema`.
+`Schedule.to_dict()` зберігає реєстр приладів разом із приладами без запусків.
 
 ## Контрольні приклади та перевірка
 

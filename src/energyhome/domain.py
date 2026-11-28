@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -207,12 +207,14 @@ def _check_minutes(value: int, what: str, allow_zero: bool = False) -> int:
     return value
 
 SCHEMA_VERSION = 1
+TARIFF_SCHEMA = './tariffs.schema.json'
 
 
 def _parse_obj(data: object, expected_type: str, required: set[str],
                optional: set[str] = frozenset()) -> Mapping[str, object]:
     """Validate versioned object envelope and exact field set."""
-    if not isinstance(data, Mapping) or data.get('schema_version') != SCHEMA_VERSION:
+    if (not isinstance(data, Mapping) or type(data.get('schema_version')) is not int
+            or data['schema_version'] != SCHEMA_VERSION):
         raise ValidationError(f'Invalid or unsupported schema_version for {expected_type}')
     if data.get('type') != expected_type:
         raise ValidationError(f'Expected type {expected_type!r}')
@@ -388,27 +390,34 @@ class House:
     """A meter and devices with distinct identifiers."""
 
     def __init__(self, house_id: str, meter: EnergyMeter,
-                 devices: list[Device] | None = None) -> None:
+                 devices: list[Device] | None = None, *, synthetic: bool | None = None) -> None:
         self.house_id = _check_id(house_id, 'House')
         self.meter = meter
         self.devices = list(devices or [])
+        if synthetic is not None and type(synthetic) is not bool:
+            raise ValidationError('House synthetic flag must be a boolean')
+        self.synthetic = synthetic
         ids = [d.device_id for d in self.devices]
         if len(ids) != len(set(ids)):
             raise ValidationError('Device ids must be unique')
 
     def to_dict(self) -> dict[str, object]:
         """Serialize house, its meter and devices to a versioned dictionary."""
-        return {'schema_version': SCHEMA_VERSION, 'type': 'house', 'house_id': self.house_id,
+        data = {'schema_version': SCHEMA_VERSION, 'type': 'house', 'house_id': self.house_id,
                 'meter': self.meter.to_dict(), 'devices': [d.to_dict() for d in self.devices]}
+        if self.synthetic is not None:
+            data['synthetic'] = self.synthetic
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> 'House':
         """Deserialize house with strict validation of nested meter and devices."""
         obj = _parse_obj(data, 'house', {'house_id', 'meter', 'devices'}, {'synthetic'})
-        if ('synthetic' in obj and type(obj['synthetic']) is not bool) or not isinstance(obj['devices'], list):
+        if ('synthetic' in obj and type(obj['synthetic']) is not bool
+                or not isinstance(obj['devices'], list)):
             raise ValidationError('Invalid synthetic flag or devices list in House')
         return cls(obj['house_id'], EnergyMeter.from_dict(obj['meter']),
-                   [Device.from_dict(d) for d in obj['devices']])
+                   [Device.from_dict(d) for d in obj['devices']], synthetic=obj.get('synthetic'))
 
 
 class TariffValidationError(TariffError, ValidationError):
@@ -523,22 +532,41 @@ def tariff_from_config(tariff_id: str, registry: Mapping[str, Mapping[str, objec
     except (KeyError, TypeError, ValueError, TariffError, OverflowError) as error:
         raise TariffValidationError(f'Invalid tariff {tariff_id!r}: {error}') from error
 
-def tariffs_to_dict(tariffs: Mapping[str, Tariff], *, synthetic: bool = True) -> dict[str, object]:
-    """Serialize a tariff registry matching tariffs.schema.json (schema_version=1)."""
-    return {'schema_version': SCHEMA_VERSION, 'synthetic': synthetic, 'currency': 'UAH',
+class TariffRegistry(dict[str, Tariff]):
+    """Tariff lookup that retains the JSON registry metadata."""
+
+    def __init__(self, tariffs: Mapping[str, Tariff], *, synthetic: bool,
+                 schema: str | None = None) -> None:
+        super().__init__(tariffs)
+        self.synthetic = synthetic
+        self.schema = schema
+
+
+def tariffs_to_dict(tariffs: Mapping[str, Tariff], *,
+                    synthetic: bool | None = None) -> dict[str, object]:
+    """Serialize a tariff registry, retaining its metadata when available."""
+    if synthetic is None:
+        synthetic = tariffs.synthetic if isinstance(tariffs, TariffRegistry) else True
+    data = {'schema_version': SCHEMA_VERSION, 'synthetic': synthetic, 'currency': 'UAH',
             'energy_unit': 'kWh', 'tariffs': {tid: t.to_dict() for tid, t in tariffs.items()}}
+    if isinstance(tariffs, TariffRegistry) and tariffs.schema is not None:
+        data['$schema'] = tariffs.schema
+    return data
 
 
-def tariffs_from_dict(data: Mapping[str, object]) -> dict[str, Tariff]:
+def tariffs_from_dict(data: Mapping[str, object]) -> TariffRegistry:
     """Deserialize and strictly validate a tariff registry without silent defaults."""
     req = {'schema_version', 'synthetic', 'currency', 'energy_unit', 'tariffs'}
-    if (not isinstance(data, Mapping) or data.get('schema_version') != SCHEMA_VERSION
+    if (not isinstance(data, Mapping) or type(data.get('schema_version')) is not int
+            or data['schema_version'] != SCHEMA_VERSION
             or not req.issubset(data.keys()) or not set(data.keys()).issubset(req | {'$schema'})
             or type(data['synthetic']) is not bool or data['currency'] != 'UAH'
             or data['energy_unit'] != 'kWh' or not isinstance(data['tariffs'], Mapping)
+            or ('$schema' in data and data['$schema'] != TARIFF_SCHEMA)
             or not data['tariffs']):
         raise TariffValidationError('Invalid tariffs registry')
-    return {tid: tariff_from_config(tid, data['tariffs']) for tid in data['tariffs']}
+    tariffs = {tid: tariff_from_config(tid, data['tariffs']) for tid in data['tariffs']}
+    return TariffRegistry(tariffs, synthetic=data['synthetic'], schema=data.get('$schema'))
 
 @dataclass(frozen=True)
 class ScheduledRun:
@@ -561,6 +589,7 @@ class Schedule:
     """Ordered runs whose device IDs belong to an explicit device registry."""
 
     _runs: tuple[ScheduledRun, ...]
+    _device_ids: frozenset[str] = field(compare=False)
 
     def __init__(self, runs: Iterable[ScheduledRun] = (),
                  *, device_ids: Iterable[str] = ()) -> None:
@@ -573,6 +602,7 @@ class Schedule:
                 raise ValidationError(f'Unknown device id: {run.device_id}')
         ordered = tuple(sorted(entries, key=lambda r: (r.start, r.device_id)))
         object.__setattr__(self, '_runs', ordered)
+        object.__setattr__(self, '_device_ids', known)
 
     def __len__(self) -> int:
         return len(self._runs)
@@ -585,12 +615,14 @@ class Schedule:
 
     def to_dict(self, device_ids: Iterable[str] | None = None) -> dict[str, object]:
         """Serialize schedule and device registry to a versioned dictionary."""
-        known = sorted(set(device_ids) if device_ids is not None
-                       else {r.device_id for r in self._runs})
+        known = (self._device_ids if device_ids is None
+                 else frozenset(_check_id(value, 'Device') for value in device_ids))
+        if any(run.device_id not in known for run in self._runs):
+            raise ValidationError('Schedule registry must include all scheduled devices')
         runs = [{'device_id': r.device_id, 'start': r.start.isoformat(),
                  'duration': r.duration} for r in self._runs]
         return {'schema_version': SCHEMA_VERSION, 'type': 'schedule',
-                'device_ids': known, 'runs': runs}
+                'device_ids': sorted(known), 'runs': runs}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> 'Schedule':
