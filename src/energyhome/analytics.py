@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from itertools import groupby
 from math import isclose, isfinite
 from pathlib import Path
@@ -17,7 +18,7 @@ from .core import (
     merge_cost_breakdowns, profile_metrics,
 )
 from .dataio import clean_readings
-from .domain import LoadProfile, MeterReading, Tariff
+from .domain import LoadProfile, MeterReading, SavingsResult, Tariff
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -415,3 +416,112 @@ def rolling_stats(frame: DataFrame, window: int,
     minimum = window if min_periods is None else min_periods
     rolling = frame['power_kw'].rolling(window, min_periods=minimum)
     return rolling.mean().to_frame('rolling_mean_kw').assign(rolling_peak_kw=rolling.max())
+
+
+def _pivot_step(frame: DataFrame) -> int:
+    """Validate finite, consistent, nonoverlapping W5 intervals before aggregation."""
+    import numpy as np
+    import pandas as pd
+
+    step = frame.attrs.get('step_minutes')
+    if (type(step) is not int or step <= 0
+            or not {'power_kw', 'energy_kwh'}.issubset(frame.columns)
+            or not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None):
+        raise ValueError('Expected a W5 frame with an aware index and positive step_minutes')
+    if (frame.index.hasnans or not frame.index.is_unique or not frame.index.is_monotonic_increasing
+            or (frame.index[1:] < frame.index[:-1] + pd.Timedelta(minutes=step)).any()):
+        raise ValueError('Intervals must be increasing, unique and nonoverlapping')
+    values = frame[['power_kw', 'energy_kwh']]
+    if any(not pd.api.types.is_numeric_dtype(t) or pd.api.types.is_bool_dtype(t)
+           or pd.api.types.is_complex_dtype(t)
+           for t in values.dtypes):
+        raise ValueError('Power and energy must be numeric')
+    if (not np.isfinite(values.to_numpy(dtype=float)).all() or (values < 0).any().any()
+            or not np.allclose(values.energy_kwh, values.power_kw * step / 60,
+                               rtol=1e-12, atol=1e-12)):
+        raise ValueError('Power and energy must be finite, nonnegative and consistent')
+    return step
+
+
+def group_day_hour(frame: DataFrame, timezone_name: str = 'Europe/Kyiv') -> DataFrame:
+    """Group local date/hour into observed kWh, coverage hours and weighted mean kW.
+
+    The bin quantum divides UTC offsets and one civil hour, preserving half-hour
+    DST changes. Day-long intervals use minute bins to cover interior transitions.
+    """
+    import numpy as np
+    import pandas as pd
+
+    ZoneInfo(timezone_name)
+    step = _pivot_step(frame)
+    local = frame.index.union(frame.index + pd.Timedelta(minutes=step)).tz_convert(timezone_name)
+    offsets = local.tz_localize(None).as_unit('ns').asi8 - local.as_unit('ns').asi8
+    freq = f'{np.gcd.reduce(offsets, initial=3_600_000_000_000)}ns' if step < 1440 else 'min'
+    hourly = dataframe_summary(frame, freq, timezone_name)
+    coverage = dataframe_summary(frame.assign(power_kw=1.0, energy_kwh=step / 60),
+                                 freq, timezone_name)
+    hourly['observed_hours'] = coverage['energy_kwh']
+    grouped = hourly.assign(date=hourly.index.date, hour=hourly.index.hour).groupby(
+        ['date', 'hour'], sort=True)[['energy_kwh', 'observed_hours']].sum()
+    grouped['mean_power_kw'] = (grouped.energy_kwh / grouped.observed_hours).fillna(0.0)
+    grouped.attrs = {'timezone': timezone_name, 'missing_policy': 'zero observed contribution'}
+    return grouped
+
+
+def pivot_day_hour(frame: DataFrame, timezone_name: str = 'Europe/Kyiv') -> DataFrame:
+    """Return date x 0..23 mean kW; missing cells display zero, not inferred measurements."""
+    table = group_day_hour(frame, timezone_name).reset_index().pivot(
+        index='date', columns='hour', values='mean_power_kw').reindex(columns=range(24)).fillna(0.0)
+    table.attrs = {'unit': 'kW', 'timezone': timezone_name,
+                   'missing_policy': '0 display; consult group_day_hour.observed_hours'}
+    return table
+
+
+def pivot_device_day(frames: Mapping[str, DataFrame],
+                     timezone_name: str = 'Europe/Kyiv') -> DataFrame:
+    """Return device x local date observed kWh from explicitly labelled device frames."""
+    import pandas as pd
+
+    ZoneInfo(timezone_name)
+    daily = {}
+    for device_id, frame in frames.items():
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise ValueError('Device IDs must be nonempty strings')
+        _pivot_step(frame)
+        totals = dataframe_summary(frame, 'D', timezone_name)
+        daily[device_id] = pd.Series(totals.energy_kwh.to_numpy(), index=totals.index.date)
+    table = pd.DataFrame(daily).T
+    if len(table.columns):
+        days = pd.date_range(min(table.columns), max(table.columns), freq='D').date
+        table = table.reindex(columns=days)
+    table = table.fillna(0.0).astype('float64').rename_axis(index='device_id', columns='date')
+    table.attrs = {'unit': 'kWh', 'timezone': timezone_name,
+                   'missing_policy': '0 observed contribution; no device inference'}
+    return table
+
+
+def compare_schedule_summary(before: LoadProfile, after: LoadProfile,
+                             savings: SavingsResult) -> DataFrame:
+    """Compare matching grids; savings rows mean before minus after, including signed kW."""
+    import pandas as pd
+
+    if (before.timestamps != after.timestamps
+            or before.resolution_minutes != after.resolution_minutes):
+        raise ValueError('Before/after profiles must share the same period and interval grid')
+    costs = [savings.baseline_cost_uah, savings.optimized_cost_uah, savings.savings_uah]
+    if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
+            for v in costs) or min(costs[:2]) < 0
+            or not isclose(costs[0] - costs[1], costs[2], rel_tol=0, abs_tol=1e-8)):
+        raise ValueError('SavingsResult must contain finite, consistent UAH totals')
+    energy = [sum((Fraction(str(p)) for _, p in profile), Fraction(0))
+              * Fraction(profile.resolution_minutes, 60) for profile in (before, after)]
+    peaks = [profile.peak_kw() for profile in (before, after)]
+    table = pd.DataFrame({'cost_uah': costs,
+                          'energy_kwh': [round(float(v), 4)
+                                         for v in (*energy, energy[0] - energy[1])],
+                          'peak_kw': [*peaks, peaks[0] - peaks[1]]},
+                         index=pd.Index(['before', 'after', 'savings'], name='scenario'),
+                         dtype='float64')
+    table.attrs = {'delta': 'before - after; cost saving is not energy saving',
+                   'units': {'cost_uah': 'UAH', 'energy_kwh': 'kWh', 'peak_kw': 'kW'}}
+    return table

@@ -1,0 +1,350 @@
+{
+  "checked_on": "2026-11-28",
+  "synthetic": true,
+  "source_fixture": "tests/fixtures/w6_shifted_cycle.json",
+  "tariffs": "config/tariffs.json (synthetic)",
+  "optimizer_integration": "pending W6-C; profiles verified against CyclicDevice in tests",
+  "phases": {
+    "before": {
+      "group_day_hour": [
+        {
+          "date": "2026-01-15",
+          "hour": 22,
+          "energy_kwh": 2.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 2.0
+        },
+        {
+          "date": "2026-01-15",
+          "hour": 23,
+          "energy_kwh": 0.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 0.0
+        },
+        {
+          "date": "2026-01-16",
+          "hour": 0,
+          "energy_kwh": 0.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 0.0
+        },
+        {
+          "date": "2026-01-16",
+          "hour": 1,
+          "energy_kwh": 0.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 0.0
+        }
+      ],
+      "day_hour": {
+        "index_name": "date",
+        "column_name": "hour",
+        "columns": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "17",
+          "18",
+          "19",
+          "20",
+          "21",
+          "22",
+          "23"
+        ],
+        "rows": [
+          {
+            "label": "2026-01-15",
+            "values": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              2.0,
+              0.0
+            ]
+          },
+          {
+            "label": "2026-01-16",
+            "values": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ],
+        "metadata": {
+          "unit": "kW",
+          "timezone": "Europe/Kyiv",
+          "missing_policy": "0 display; consult group_day_hour.observed_hours"
+        }
+      },
+      "device_day": {
+        "index_name": "device_id",
+        "column_name": "date",
+        "columns": [
+          "2026-01-15",
+          "2026-01-16"
+        ],
+        "rows": [
+          {
+            "label": "washer",
+            "values": [
+              2.0,
+              0.0
+            ]
+          }
+        ],
+        "metadata": {
+          "unit": "kWh",
+          "timezone": "Europe/Kyiv",
+          "missing_policy": "0 observed contribution; no device inference"
+        }
+      }
+    },
+    "after": {
+      "group_day_hour": [
+        {
+          "date": "2026-01-15",
+          "hour": 22,
+          "energy_kwh": 0.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 0.0
+        },
+        {
+          "date": "2026-01-15",
+          "hour": 23,
+          "energy_kwh": 0.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 0.0
+        },
+        {
+          "date": "2026-01-16",
+          "hour": 0,
+          "energy_kwh": 2.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 2.0
+        },
+        {
+          "date": "2026-01-16",
+          "hour": 1,
+          "energy_kwh": 0.0,
+          "observed_hours": 1.0,
+          "mean_power_kw": 0.0
+        }
+      ],
+      "day_hour": {
+        "index_name": "date",
+        "column_name": "hour",
+        "columns": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "17",
+          "18",
+          "19",
+          "20",
+          "21",
+          "22",
+          "23"
+        ],
+        "rows": [
+          {
+            "label": "2026-01-15",
+            "values": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "label": "2026-01-16",
+            "values": [
+              2.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ],
+        "metadata": {
+          "unit": "kW",
+          "timezone": "Europe/Kyiv",
+          "missing_policy": "0 display; consult group_day_hour.observed_hours"
+        }
+      },
+      "device_day": {
+        "index_name": "device_id",
+        "column_name": "date",
+        "columns": [
+          "2026-01-15",
+          "2026-01-16"
+        ],
+        "rows": [
+          {
+            "label": "washer",
+            "values": [
+              0.0,
+              2.0
+            ]
+          }
+        ],
+        "metadata": {
+          "unit": "kWh",
+          "timezone": "Europe/Kyiv",
+          "missing_policy": "0 observed contribution; no device inference"
+        }
+      }
+    }
+  },
+  "comparison": {
+    "index_name": "scenario",
+    "column_name": null,
+    "columns": [
+      "cost_uah",
+      "energy_kwh",
+      "peak_kw"
+    ],
+    "rows": [
+      {
+        "label": "before",
+        "values": [
+          5.0,
+          2.0,
+          2.0
+        ]
+      },
+      {
+        "label": "after",
+        "values": [
+          2.5,
+          2.0,
+          2.0
+        ]
+      },
+      {
+        "label": "savings",
+        "values": [
+          2.5,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "metadata": {
+      "delta": "before - after; cost saving is not energy saving",
+      "units": {
+        "cost_uah": "UAH",
+        "energy_kwh": "kWh",
+        "peak_kw": "kW"
+      }
+    }
+  }
+}
