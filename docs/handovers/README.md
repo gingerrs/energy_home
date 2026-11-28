@@ -49,6 +49,7 @@
 
 | Роль | Автор | Документ |
 |---|---|---|
+| C — NumPy, накопичувальні суми й benchmark | Андрій | [HANDOVER-C.md](W5/HANDOVER-C.md) |
 | D — DataFrame-контракт, resample, rolling і календарні ознаки | Маргарита | [HANDOVER-D.md](W5/HANDOVER-D.md) |
 
 ## Наступні передачі
