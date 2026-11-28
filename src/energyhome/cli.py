@@ -5,13 +5,19 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from datetime import datetime, timezone
+from collections.abc import Callable, Mapping
+from dataclasses import fields, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .domain import EnergyError, Tariff, TariffError, tariff_from_config
+from .domain import (
+    CyclicDevice, EnergyError, EnergyMeter, House, OptimizationRequest, OptimizationResult,
+    ScheduleConflictError, ScheduledRun, Tariff, TariffError, ValidationError, tariff_from_config,
+)
 from .infra import cache_profile, configure_logging, log_call, timed
 
 logger = logging.getLogger(__name__)
+OPTIMIZERS = {'greedy': 'optimize_greedy', 'exact': 'optimize_exact_small'}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument('--tariffs', type=Path, help='Tariff configuration JSON path')
     report.add_argument('--from', dest='date_from', help='Inclusive ISO time with Z or UTC offset')
     report.add_argument('--to', dest='date_to', help='Exclusive ISO time with Z or UTC offset')
+    optimize = commands.add_parser('optimize', help='Move flexible runs to a cheaper schedule')
+    optimize.add_argument('--scenario', required=True, type=Path, help='Scenario JSON path')
+    optimize.add_argument('--method', default='greedy', choices=tuple(OPTIMIZERS))
     return parser
 
 
@@ -144,6 +153,53 @@ def load_report(path: Path, tariff_id: str, config_path: Path | None = None,
     return _render_report(path, tariff_id, load_tariffs(config_path), date_from, date_to)
 
 
+def optimization_status(error: Exception) -> str:
+    """Name the state shown for a failed optimization (search limit = core.SearchLimitError)."""
+    if isinstance(error, (ScheduleConflictError, ValidationError)):
+        return 'Неможливий розклад'
+    if type(error).__name__ == 'SearchLimitError':
+        return 'Перевищено межу перебору exact'
+    return 'Помилка'
+
+
+def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
+                      load: Callable[[Path], OptimizationRequest] | None = None,
+                      optimizers: Mapping[str, Callable[..., OptimizationResult]] | None = None,
+                      ) -> str:
+    """Optimize one scenario with core and render the old and new schedules with savings."""
+    from . import core, dataio
+
+    load = load or getattr(dataio, 'load_scenario', None)
+    optimizer = (optimizers or {}).get(method) or getattr(core, OPTIMIZERS[method], None)
+    if load is None or optimizer is None:
+        raise EnergyError(f'Not integrated yet: dataio.load_scenario or core.{OPTIMIZERS[method]}')
+    request = load(path)
+    if limit_kw is not None:
+        old = request.house
+        meter = EnergyMeter(old.meter.meter_id, limit_kw)
+        request = replace(request, house=House(old.house_id, meter, old.devices))
+    result = optimizer(request)
+    baseline = [ScheduledRun(d.device_id, request.period[0] + timedelta(minutes=d.start_minute),
+                             d.cycle_minutes) for d in request.house.devices
+                if isinstance(d, CyclicDevice)]
+    lines = [f'Метод: {method}; ліміт будинку: {request.house.meter.max_power_kw} kW']
+    for title, runs in (('Початковий розклад', baseline), ('Новий розклад', result.schedule)):
+        lines.append(f'{title}:')
+        lines += [f'  {r.device_id}: {r.start.isoformat()} ({r.duration} хв)' for r in runs]
+    lines += [f'{f.name}: {getattr(result.savings, f.name)}' for f in fields(result.savings)]
+    return '\n'.join(lines)
+
+
+def command_optimize(args: argparse.Namespace) -> int:
+    """Print the optimization result or one readable error with exit code 1."""
+    try:
+        print(optimize_scenario(args.scenario, args.method))
+        return 0
+    except (EnergyError, ValueError, OSError) as error:
+        logger.error('%s: %s', optimization_status(error), error)
+        return 1
+
+
 def command_report(args: argparse.Namespace) -> int:
     """Print the report or one readable error, returning a process exit code."""
     try:
@@ -166,6 +222,8 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(args.log_level)
     if args.command == 'report':
         return command_report(args)
+    if args.command == 'optimize':
+        return command_optimize(args)
     from .ui import launch_app
 
     try:
