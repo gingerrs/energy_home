@@ -73,16 +73,21 @@ def launch_app() -> None:
         tariff.configure(values=choices)
         tariff.set(choices[0] if choices else '')
 
+    def set_busy(busy: bool) -> None:
+        state = 'disabled' if busy else '!disabled'
+        for control in controls:
+            control.state([state])
+
     def show_result() -> None:
         if results.empty():
             root.after(50, show_result)
         else:
             show(*results.get_nowait())
-            submit.state(['!disabled'])
+            set_busy(False)
 
     def start_report() -> None:
         if tariff.get():
-            submit.state(['disabled'])
+            set_busy(True)
             show('Завантаження звіту…', '')
             args = (results, csv_path.get(), tariff.get(), config.get(), start.get(), end.get())
             Thread(target=_run_report, args=args, daemon=True).start()
@@ -90,6 +95,8 @@ def launch_app() -> None:
 
     submit = ttk.Button(root, text='Показати звіт', command=start_report)
     submit.grid(row=4, column=2, columnspan=2, pady=4)
+    controls = [widget for widget in root.winfo_children()
+                if isinstance(widget, (ttk.Entry, ttk.Combobox, ttk.Button))]
     config.trace_add('write', refresh_tariffs)
     refresh_tariffs()
     root.mainloop()

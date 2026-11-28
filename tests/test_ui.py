@@ -73,3 +73,37 @@ class TestReportController(unittest.TestCase):
         with patch('energyhome.ui.launch_app') as launch:
             self.assertEqual(cli.main(['gui']), 0)
         launch.assert_called_once_with()
+
+    def test_running_report_locks_inputs_until_its_result_is_shown(self) -> None:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog, ttk
+        except ImportError as error:
+            self.skipTest(str(error))
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(str(error))
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        with patch.object(tk, 'Tk', return_value=root), patch.object(root, 'mainloop'):
+            ui.launch_app()
+        controls = [widget for widget in root.winfo_children()
+                    if isinstance(widget, (ttk.Entry, ttk.Combobox, ttk.Button))]
+        csv_entry, config_entry = [widget for widget in controls if type(widget) is ttk.Entry][:2]
+        config_picker = [widget for widget in controls if isinstance(widget, ttk.Button)
+                         and widget['text'] == 'Огляд…'][1]
+        submit = next(widget for widget in controls if isinstance(widget, ttk.Button)
+                      and widget['text'] == 'Показати звіт')
+        csv_entry.insert(0, str(CSV))
+        with patch.object(ui, 'Thread') as worker, patch.object(root, 'after') as after:
+            submit.invoke()
+            self.assertTrue(all(widget.instate(['disabled']) for widget in controls))
+            with patch.object(filedialog, 'askopenfilename') as picker:
+                config_picker.invoke()
+                picker.assert_not_called()
+            job = worker.call_args.kwargs
+            job['target'](*job['args'])
+            after.call_args.args[1]()
+        self.assertTrue(all(widget.instate(['!disabled']) for widget in controls))
+        self.assertTrue(config_entry.instate(['readonly']))
