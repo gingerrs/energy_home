@@ -344,21 +344,67 @@ def profile_to_dataframe(readings: Iterable[MeterReading | tuple[datetime, float
         raise ValueError('Timestamps must be unique and increasing')
     power = pd.Series([p for _, p in rows], index=index, dtype='float64')
     local = index.tz_convert(timezone_name)
-    return pd.DataFrame({'power_kw': power, 'energy_kwh': power * step / 60,
-                         'date': local.date, 'hour': local.hour,
-                         'day_of_week': local.dayofweek}, index=index)
+    frame = pd.DataFrame({'power_kw': power, 'energy_kwh': power * step / 60,
+                          'date': local.date, 'hour': local.hour,
+                          'day_of_week': local.dayofweek}, index=index)
+    frame.attrs['step_minutes'] = step
+    return frame
 
 
 def dataframe_summary(frame: DataFrame, freq: str = 'D',
                       timezone_name: str = 'Europe/Kyiv') -> DataFrame:
-    """Resample by local calendar periods: energy is summed, never averaged.
+    """Resample by local calendar periods, splitting readings at period boundaries.
 
-    Empty bins inside the range stay visible with intervals = 0 (no filling).
+    Frames without interval length metadata are grouped by timestamp.
     """
-    grouped = frame.tz_convert(timezone_name).resample(freq)
-    power = grouped['power_kw']
-    return grouped['energy_kwh'].sum().to_frame().assign(
-        mean_power_kw=power.mean(), peak_kw=power.max(), intervals=power.count())
+    import numpy as np
+    import pandas as pd
+
+    local = frame.tz_convert(timezone_name).sort_index()
+    step = frame.attrs.get('step_minutes')
+    if local.empty or step is None:
+        return local.resample(freq).agg(
+            energy_kwh=('energy_kwh', 'sum'), mean_power_kw=('power_kw', 'mean'),
+            peak_kw=('power_kw', 'max'), intervals=('power_kw', 'count'))
+
+    starts = local.index.as_unit('ns')
+    duration = pd.Timedelta(minutes=step)
+    ends = starts + duration
+    span = pd.DatetimeIndex([starts[0], ends[-1] - pd.Timedelta(nanoseconds=1)],
+                            name=starts.name)
+    periods = pd.Series(index=span, dtype='float64').resample(freq)
+    labels = periods.size().index
+    if periods.closed == 'right':
+        midnights = labels.tz_localize(None) + pd.Timedelta(days=1)
+        boundaries = midnights.tz_localize(timezone_name, ambiguous=True,
+                                           nonexistent='shift_forward')
+    else:
+        next_boundary = pd.date_range(labels[-1], periods=2, freq=freq)[-1]
+        boundaries = labels[1:].insert(len(labels) - 1, next_boundary)
+
+    first_bucket = boundaries.searchsorted(starts, side='right')
+    last_bucket = boundaries.searchsorted(ends, side='left')
+    counts = last_bucket - first_bucket + 1
+    rows = np.repeat(np.arange(len(local)), counts)
+    fragment_offsets = np.arange(len(rows)) - np.repeat(counts.cumsum() - counts, counts)
+    buckets = first_bucket[rows] + fragment_offsets
+
+    edges = boundaries.insert(0, starts[0]).as_unit('ns').asi8
+    left = np.maximum(starts.asi8[rows], edges[buckets])
+    right = np.minimum(ends.asi8[rows], edges[buckets + 1])
+    fractions = (right - left) / duration.value
+    fragments = local[['energy_kwh', 'power_kw']].iloc[rows].set_axis(labels[buckets])
+    fragments['energy_kwh'] *= fractions
+    fragments['weighted_power'] = fragments['power_kw'] * fractions
+    fragments['coverage'] = np.where(fragments['power_kw'].notna(), fractions, 0)
+    summary = fragments.groupby(level=0).agg(
+        energy_kwh=('energy_kwh', 'sum'), weighted_power=('weighted_power', 'sum'),
+        coverage=('coverage', 'sum'), peak_kw=('power_kw', 'max'), intervals=('power_kw', 'count'),
+    ).reindex(labels)
+    summary['mean_power_kw'] = summary.pop('weighted_power') / summary.pop('coverage')
+    summary['energy_kwh'] = summary['energy_kwh'].fillna(0)
+    summary['intervals'] = summary['intervals'].fillna(0).astype('int64')
+    return summary[['energy_kwh', 'mean_power_kw', 'peak_kw', 'intervals']]
 
 
 def rolling_stats(frame: DataFrame, window: int,
@@ -366,5 +412,6 @@ def rolling_stats(frame: DataFrame, window: int,
     """Rolling mean and peak power over `window` observed intervals (rows)."""
     if type(window) is not int or window <= 0:
         raise ValueError('Window must be a positive integer')
-    rolling = frame['power_kw'].rolling(window, min_periods=min_periods or window)
+    minimum = window if min_periods is None else min_periods
+    rolling = frame['power_kw'].rolling(window, min_periods=minimum)
     return rolling.mean().to_frame('rolling_mean_kw').assign(rolling_peak_kw=rolling.max())

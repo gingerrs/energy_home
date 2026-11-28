@@ -2,6 +2,7 @@
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
+from math import isnan
 from pathlib import Path
 
 from energyhome.analytics import (
@@ -52,6 +53,35 @@ class TestDataFrameW5(unittest.TestCase):
         hourly = dataframe_summary(frame, 'h')
         self.assertAlmostEqual(hourly['energy_kwh'].sum(), profile.energy_kwh())
 
+    def test_resample_splits_shifted_intervals_across_hours(self) -> None:
+        start = datetime(2026, 1, 15, 0, 5, tzinfo=UTC)
+        frame = profile_to_dataframe(utc_profile(start, [1.0] * 4))
+        hourly = dataframe_summary(frame, 'h', timezone_name='UTC')
+        self.assertEqual(list(hourly.index.hour), [0, 1])
+        self.assertAlmostEqual(hourly['energy_kwh'].iloc[0], 55 / 60)
+        self.assertAlmostEqual(hourly['energy_kwh'].iloc[1], 5 / 60)
+        self.assertEqual(hourly['intervals'].tolist(), [4, 1])
+        self.assertEqual(hourly['mean_power_kw'].tolist(), [1.0, 1.0])
+
+    def test_resample_weights_power_by_coverage_and_keeps_gaps(self) -> None:
+        start = datetime(2026, 1, 15, 0, 50, tzinfo=UTC)
+        readings = [(start, 2), (start + timedelta(minutes=15), 8),
+                    (start + timedelta(hours=3), 4)]
+        hourly = dataframe_summary(profile_to_dataframe(readings), 'h', timezone_name='UTC')
+        self.assertAlmostEqual(hourly['mean_power_kw'].iloc[1], 6.5)
+        self.assertEqual(hourly['peak_kw'].iloc[1], 8)
+        self.assertEqual(hourly['intervals'].iloc[2], 0)
+        self.assertEqual(hourly['energy_kwh'].iloc[2], 0)
+        self.assertTrue(isnan(hourly['mean_power_kw'].iloc[2]))
+
+    def test_week_ending_monday_splits_at_the_end_of_monday(self) -> None:
+        start = datetime(2026, 1, 19, 23, 55, tzinfo=UTC)
+        frame = profile_to_dataframe(utc_profile(start, [1.0]))
+        weekly = dataframe_summary(frame, 'W-MON', timezone_name='UTC')
+        self.assertEqual(list(weekly.index.day), [19, 26])
+        self.assertAlmostEqual(weekly['energy_kwh'].iloc[0], 5 / 60)
+        self.assertAlmostEqual(weekly['energy_kwh'].iloc[1], 10 / 60)
+
     def test_rolling_window_two_and_min_periods(self) -> None:
         frame = profile_to_dataframe(
             utc_profile(datetime(2026, 1, 15, tzinfo=UTC), [1.0, 2.0, 3.0]))
@@ -61,6 +91,9 @@ class TestDataFrameW5(unittest.TestCase):
         self.assertEqual(strict['rolling_peak_kw'].tolist()[1:], [2.0, 3.0])
         loose = rolling_stats(frame, 2, min_periods=1)
         self.assertEqual(loose['rolling_mean_kw'].tolist(), [1.0, 1.5, 2.5])
+        zero = rolling_stats(frame, 2, min_periods=0)
+        self.assertEqual(zero['rolling_mean_kw'].tolist(), [1.0, 1.5, 2.5])
+        self.assertEqual(zero['rolling_peak_kw'].tolist(), [1.0, 2.0, 3.0])
         with self.assertRaises(ValueError):
             rolling_stats(frame, 0)
 

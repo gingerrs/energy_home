@@ -5,7 +5,7 @@
 
 ## Результат
 
-- `src/energyhome/analytics.py`. Додано 43 рядки, разом із docstrings:
+- `src/energyhome/analytics.py`:
   - `FRAME_COLUMNS` — порядок колонок контракту;
   - `profile_to_dataframe(readings, step_minutes=15, timezone_name='Europe/Kyiv', start=None, end=None)`;
   - `dataframe_summary(frame, freq='D', timezone_name='Europe/Kyiv')` — resample;
@@ -14,8 +14,8 @@
 - `pyproject.toml` — залежність `pandas>=2.2,<4`.
 - `README.md` — рядок про залежності; `docs/handovers/README.md` — W5 в індексі.
 
-Pandas зосереджено в `analytics.py` і імпортується всередині цих трьох
-функцій, як matplotlib у графіках. Тому `energyhome report` і далі не
+Pandas завантажується в `analytics.py` під час роботи з DataFrame.
+Тому `energyhome report` і далі не
 завантажує NumPy/pandas: це перевіряє наявний тест `test_cli.py`.
 Тарифних розрахунків у pandas немає. Вартість лишається в `core`.
 
@@ -38,20 +38,23 @@ Pandas зосереджено в `analytics.py` і імпортується вс
 `SubProfile`, потік `MeterReading` з `iter_clean_readings`. Крок береться з
 `resolution_minutes` профілю або з аргументу. `start`/`end` обирають період
 `[start, end)`: конвертується лише він, а не весь сирий файл. Пропуски не
-заповнюються. Час без поясу, дублікати чи зворотний порядок дають `ValueError`.
+заповнюються. Крок зберігається в `frame.attrs['step_minutes']`.
+Час без поясу, дублікати чи зворотний порядок дають `ValueError`.
 
 ## Resample і rolling
 
 `dataframe_summary` групує за **місцевими** календарними періодами
-(`'D'`, `'h'`, `'W-MON'`, `'MS'` тощо). Результат: `energy_kwh` (сума),
-`mean_power_kw` і `peak_kw` (по спостережених інтервалах) та `intervals`
-(кількість). Енергія завжди **сумується**, а не усереднюється, тому
-загальна сума зберігається. Порожній період усередині діапазону лишається
-видимим з `intervals = 0` і NaN-потужністю, без вигаданих нулів.
+(`'D'`, `'h'`, `'W-MON'`, `'MS'` тощо). Енергія інтервалу на межі
+періодів розподіляється пропорційно до тривалості в кожному з них.
+`mean_power_kw` зважена за покритою тривалістю, `peak_kw` є максимумом,
+а `intervals` рахує вимірювання, які повністю або частково входять у період.
+Порожні періоди мають `intervals = 0` і NaN-потужність. DataFrame без
+метаданих кроку групується за мітками часу.
 
 `rolling_stats` дає `rolling_mean_kw` і `rolling_peak_kw` за `window`
 спостережених інтервалів (рядків). За замовчуванням `min_periods = window`,
-тобто перші `window − 1` значень — NaN.
+тобто перші `window − 1` значень — NaN. Явне `min_periods=0` передається
+в pandas без підстановки розміру вікна.
 
 ## Відтворення
 
@@ -62,8 +65,6 @@ python -m pip install -e .        # підтягне pandas
 PYTHONPATH=src python -m unittest tests/test_analytics_w5.py -v
 PYTHONPATH=src python -m unittest discover -s tests
 ```
-
-Пройшли всі 254 тести: 250 попередніх і 4 нові.
 
 Критерії приймання:
 
@@ -93,12 +94,12 @@ readings = iter_clean_readings('data/generated/uci_2008.csv', report,
                                SourceConfig(step_minutes=1))
 frame = profile_to_dataframe(readings, step_minutes=1)
 
-daily = dataframe_summary(frame, 'D')                 
+daily = dataframe_summary(frame, 'D')
 heat = frame.pivot_table(index='hour', columns='day_of_week',
-                         values='energy_kwh', aggfunc='sum')   
-by_hour = frame.groupby('hour')['power_kw'].mean()    
-smooth = rolling_stats(frame, 60, min_periods=30)     
-daily['energy_kwh'].plot()                            
+                         values='energy_kwh', aggfunc='sum')
+by_hour = frame.groupby('hour')['power_kw'].mean()
+smooth = rolling_stats(frame, 60, min_periods=30)
+daily['energy_kwh'].plot()
 ```
 
 Рік на 526 845 хвилинних інтервалів будується приблизно за 1–2 с і займає
@@ -116,4 +117,3 @@ daily['energy_kwh'].plot()
   а не для потокового звіту `report`, який лишається на чистому Python.
 - Pandas додано в залежності проєкту. У цьому PR чисте встановлення з
   pandas перевіряє CI (`pip install .` на Ubuntu і Windows).
-
