@@ -1,14 +1,18 @@
 import csv
 import gzip
+import io
 import json
 import zipfile
-import io
+import zlib
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
+from math import isfinite
 from pathlib import Path
 from random import Random
+from typing import TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
@@ -181,15 +185,15 @@ def iter_meter_csv(
     source_config: SourceConfig | None = None,
     mode: str = 'strict',
     report: QualityReport | None = None,
-    *, allow_gaps: bool = False,
+    *, allow_gaps: bool = False, zip_member: str | None = None,
 ) -> Iterator[MeterReading]:
-    """Читає CSV потоково та передає записи спільній перевірці strict/reject."""
+    """Читає CSV або вибраний ZIP-файл і перевіряє записи strict/reject."""
     cfg = source_config or SourceConfig()
     cfg.validate()
     if mode == 'reject' and report is None:
         raise DataImporterError('Reject mode requires a QualityReport')
     report = report if report is not None else QualityReport()
-    rows = _iter_meter_rows(path, cfg, report)
+    rows = _iter_meter_rows(path, cfg, report, zip_member=zip_member)
     yield from clean_readings(rows, cfg.step_minutes, mode, report, allow_gaps=allow_gaps)
 
 
@@ -243,7 +247,7 @@ def _iter_meter_rows(
 
 def read_chunks(
     path: Path | str, source_config: SourceConfig | None = None,
-    chunk_size: int = 1000, year: int | None = None,
+    chunk_size: int = 1000, year: int | None = None, *, zip_member: str | None = None,
 ) -> Iterator[list[tuple[int, MeterReading | RejectRecord]]]:
     """Ліниво читає CSV блоками до `chunk_size` пар (рядок, сирий запис).
 
@@ -251,6 +255,7 @@ def read_chunks(
     повертається. Помилки структури файлу виникають при читанні їхнього блоку.
     Опційний year відбирає календарний рік джерела до поділу на чанки;
     роки джерела мають іти послідовно. Фізичні номери рядків зберігаються.
+    Для ZIP з кількома файлами треба вказати `zip_member`.
     """
     if type(chunk_size) is not int or chunk_size <= 0:
         raise DataImporterError('Chunk size must be a positive integer')
@@ -259,7 +264,7 @@ def read_chunks(
     position = QualityReport()
     cfg = source_config or SourceConfig()
     cfg.validate()
-    rows = _iter_meter_rows(path, cfg, position)
+    rows = _iter_meter_rows(path, cfg, position, zip_member=zip_member)
     numbered = ((position.line + 1, row) for row in rows)
     if year is not None:
         numbered = _year_rows(numbered, cfg, year)
@@ -293,7 +298,7 @@ def _year_rows(rows: Iterable[tuple[int, MeterReading | RejectRecord]], cfg: Sou
 def iter_clean_readings(
     path: Path | str, report: QualityReport,
     source_config: SourceConfig | None = None, chunk_size: int = 1000,
-    mode: str = 'reject',
+    mode: str = 'reject', *, zip_member: str | None = None,
 ) -> Iterator[MeterReading]:
     """Потік очищених UTC-вимірювань (kW на початку інтервалу) з чанків.
 
@@ -301,7 +306,7 @@ def iter_clean_readings(
     результат і журнал не залежать від `chunk_size`.
     """
     cfg = source_config or SourceConfig()
-    for chunk in read_chunks(path, cfg, chunk_size):
+    for chunk in read_chunks(path, cfg, chunk_size, zip_member=zip_member):
         yield from clean_readings(_numbered(chunk, report),
                                   cfg.step_minutes, mode, report)
 
@@ -368,45 +373,31 @@ class ResampledBucket:
     complete: bool
 
 
-class _ZipTextWrapper(io.TextIOWrapper):
-    """Закриває текстовий потік, внутрішній потік члена та сам ZIP-архів."""
-
-    def __init__(self, raw_stream, archive: zipfile.ZipFile, inner_stream) -> None:
-        super().__init__(raw_stream, encoding="utf-8", newline="")
-        self._archive = archive
-        self._inner_stream = inner_stream
-
-    def close(self) -> None:
-        try:
-            super().close()
-        finally:
-            self._inner_stream.close()
-            self._archive.close()
-
-
-def _open_text_stream(file_path: Path, zip_member: str | None = None):
+@contextmanager
+def _open_text_stream(file_path: Path, zip_member: str | None = None) -> Iterator[TextIO]:
     """Відкриває CSV, .gz або один файл із .zip як текстовий потік."""
     suffix = file_path.suffix.lower()
-    if suffix == ".gz":
-        return gzip.open(file_path, mode="rt", encoding="utf-8", newline="")
-    if suffix == ".zip":
-        archive = zipfile.ZipFile(file_path, mode="r")
-        members = [name for name in archive.namelist() if not name.endswith("/")]
-        if zip_member is not None:
-            if zip_member not in members:
-                archive.close()
-                raise DataImporterError(f"Невідомий файл у ZIP-архіві: {zip_member}")
-            target = zip_member
+    if zip_member is not None and suffix != ".zip":
+        raise DataImporterError("zip_member можна вказати лише для ZIP-архіву")
+    try:
+        if suffix == ".zip":
+            with zipfile.ZipFile(file_path) as archive:
+                members = [member for member in archive.infolist() if not member.is_dir()
+                           and (zip_member is None or member.filename == zip_member)]
+                if len(members) != 1:
+                    raise DataImporterError(f"ZIP: очікувався один файл, знайдено {len(members)}")
+                try:
+                    raw = archive.open(members[0])
+                except RuntimeError as error:
+                    raise DataImporterError(f"Не вдалося відкрити файл у ZIP: {error}") from error
+                with raw, io.TextIOWrapper(raw, encoding="utf-8", newline="") as stream:
+                    yield stream
         else:
-            if len(members) != 1:
-                archive.close()
-                raise DataImporterError(
-                    f"ZIP має містити рівно один вхідний файл, знайдено: {len(members)}"
-                )
-            target = members[0]
-        raw_stream = archive.open(target, mode="r")
-        return _ZipTextWrapper(raw_stream, archive, raw_stream)
-    return file_path.open("r", encoding="utf-8", newline="")
+            opener = gzip.open if suffix == ".gz" else open
+            with opener(file_path, mode="rt", encoding="utf-8", newline="") as stream:
+                yield stream
+    except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error) as error:
+        raise DataImporterError(f"Некоректний архів {file_path}: {error}") from error
 
 
 def resample_readings(
@@ -417,8 +408,8 @@ def resample_readings(
     flush: bool = True,
     carry_state: dict[str, object] | None = None,
 ) -> Iterator[ResampledBucket]:
-    """Агрегує покази (kW) у вікна 15 або 60 хв зі збереженням енергії."""
-    if step_out_minutes not in (15, 60):
+    """Розподіляє енергію інтервалу між усіма UTC-вікнами, які він покриває."""
+    if type(step_out_minutes) is not int or step_out_minutes not in (15, 60):
         raise DataImporterError("step_out_minutes має бути 15 або 60")
     if type(step_in_minutes) is not int or step_in_minutes <= 0:
         raise DataImporterError("step_in_minutes має бути додатним цілим числом")
@@ -426,51 +417,60 @@ def resample_readings(
         raise DataImporterError("step_out_minutes має ділитися на step_in_minutes націло")
 
     expected = step_out_minutes // step_in_minutes
-    dt_in_hours = step_in_minutes / 60.0
-    dt_out_hours = step_out_minutes / 60.0
+    input_step = timedelta(minutes=step_in_minutes)
+    window = timedelta(minutes=step_out_minutes)
 
     state = carry_state if carry_state is not None else {}
     cur_start: datetime | None = state.get("bucket_start")
     energy_sum: float = float(state.get("energy_kwh", 0.0))
     samples: int = int(state.get("samples", 0))
+    coverage = state.get("coverage", timedelta(0))
+    previous_end = state.get("previous_end")
 
-    def _floor_bucket(ts: datetime) -> datetime:
-        ts_utc = ts.astimezone(UTC)
-        midnight = ts_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-        elapsed_minutes = int((ts_utc - midnight).total_seconds() // 60)
-        floored_minutes = (elapsed_minutes // step_out_minutes) * step_out_minutes
-        return midnight + timedelta(minutes=floored_minutes)
-
-    def _emit(b_start: datetime, e_kwh: float, count: int) -> ResampledBucket:
+    def emit(bucket_start: datetime) -> ResampledBucket:
         return ResampledBucket(
-            start_utc=b_start,
-            power_kw=e_kwh / dt_out_hours,
-            energy_kwh=e_kwh,
-            samples=count,
+            start_utc=bucket_start,
+            power_kw=energy_sum * 60 / step_out_minutes,
+            energy_kwh=energy_sum,
+            samples=samples,
             expected_samples=expected,
-            complete=(count == expected),
+            complete=coverage == window,
         )
 
     for reading in readings:
-        b_start = _floor_bucket(reading.timestamp)
-        if cur_start is None:
-            cur_start = b_start
-        elif b_start != cur_start:
-            yield _emit(cur_start, energy_sum, samples)
-            cur_start = b_start
-            energy_sum = 0.0
-            samples = 0
-        energy_sum += reading.power_kw * dt_in_hours
-        samples += 1
+        stamp, power = reading.timestamp, reading.power_kw
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            raise DataImporterError("Мітка вимірювання має містити часовий пояс")
+        if (isinstance(power, bool) or not isinstance(power, (int, float))
+                or not isfinite(power) or power < 0):
+            raise DataImporterError("Потужність має бути скінченним невід'ємним числом")
+        start = stamp.astimezone(UTC)
+        if previous_end is not None and start < previous_end:
+            raise DataImporterError("Інтервали вимірювань перекриваються або йдуть не за порядком")
+        previous_end = start + input_step
+        midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        bucket_start = midnight + (start - midnight) // window * window
+        while start < previous_end:
+            if bucket_start != cur_start:
+                if cur_start is not None:
+                    yield emit(cur_start)
+                cur_start = bucket_start
+                energy_sum, samples, coverage = 0.0, 0, timedelta(0)
+            bucket_start += window
+            end = min(previous_end, bucket_start)
+            duration = end - start
+            energy_sum += power * (duration.total_seconds() / 3600)
+            samples += 1
+            coverage += duration
+            start = end
 
     if cur_start is not None:
         if flush:
-            yield _emit(cur_start, energy_sum, samples)
             state.clear()
+            yield emit(cur_start)
         else:
-            state["bucket_start"] = cur_start
-            state["energy_kwh"] = energy_sum
-            state["samples"] = samples
+            state.update(bucket_start=cur_start, energy_kwh=energy_sum, samples=samples,
+                         coverage=coverage, previous_end=previous_end)
 
 
 def save_domain_json(path: Path | str, payload: dict[str, object]) -> Path:

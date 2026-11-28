@@ -84,6 +84,8 @@ def _load_registry(path: Path) -> dict:
 
 def _source_step(path: Path) -> int:
     metadata_path = path.with_suffix('.quality.json')
+    if not metadata_path.exists() and path.suffix.lower() in ('.gz', '.zip'):
+        metadata_path = path.with_suffix('').with_suffix('.quality.json')
     if not metadata_path.exists():
         return 15
     try:
