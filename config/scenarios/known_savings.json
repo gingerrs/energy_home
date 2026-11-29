@@ -2,7 +2,7 @@
   "schema_version": 1,
   "description": "Known savings: shifting 2 kW cyclic washer from day (4.0) to night (2.0) saves 4.00 UAH",
   "tariff_id": "two_zone",
-  "step_minutes": 60,
+  "step_minutes": 15,
   "period": ["2026-10-05T12:00:00+00:00", "2026-10-06T06:00:00+00:00"],
   "house": {
     "schema_version": 1,

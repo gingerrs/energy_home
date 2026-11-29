@@ -2,7 +2,7 @@
   "schema_version": 1,
   "description": "No savings: single-zone flat tariff yields 0.00 UAH savings regardless of shift",
   "tariff_id": "single",
-  "step_minutes": 60,
+  "step_minutes": 15,
   "period": ["2026-10-05T00:00:00+00:00", "2026-10-05T06:00:00+00:00"],
   "house": {
     "schema_version": 1,

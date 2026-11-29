@@ -3,12 +3,16 @@ from __future__ import annotations
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
-from math import floor, isfinite
+from itertools import accumulate, product
+from math import floor, isfinite, prod
 from typing import TYPE_CHECKING
 
-from energyhome.domain import LoadProfile, Tariff
+from energyhome.domain import (
+    CyclicDevice, EnergyError, LoadProfile, OptimizationRequest, OptimizationResult, SavingsResult,
+    Schedule, ScheduleConflictError, ScheduledRun, Tariff, ValidationError,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -107,6 +111,156 @@ def cumulative_cost(profile: LoadProfile | None, tariff: Tariff) -> NDArray[np.f
 
     charges = _numpy_energy(profile) * _numpy_rates(profile, tariff)
     return np.fromiter((_money(v) for v in np.cumsum(charges)), dtype=np.float64)
+
+
+class SearchLimitError(EnergyError):
+    """The candidate grid exceeds the configured exact search budget."""
+
+
+def baseline_schedule(request: OptimizationRequest) -> Schedule:
+    """Build the original schedule using elapsed minutes on the UTC timeline."""
+    start = request.period[0].astimezone(UTC)
+    devices = request.house.devices
+    return Schedule(
+        (ScheduledRun(d.device_id, start + timedelta(minutes=d.start_minute), d.cycle_minutes)
+         for d in devices if isinstance(d, CyclicDevice)),
+        device_ids=(d.device_id for d in devices),
+    )
+
+
+def schedule_profile(request: OptimizationRequest, schedule: Schedule) -> LoadProfile:
+    """Build the profile for a complete schedule on the request grid."""
+    start, end = (t.astimezone(UTC) for t in request.period)
+    step = request.step_minutes
+    runs = {run.device_id: run for run in schedule}
+    offsets = range(0, (end - start) // timedelta(minutes=1), step)
+    loads = [Fraction()] * len(offsets)
+    for device in request.house.devices:
+        power = Fraction(str(device.power_kw))
+        if isinstance(device, CyclicDevice):
+            run = runs[device.device_id]
+            first = (run.start - start) // timedelta(minutes=step)
+            slots = range(first, first + run.duration // step)
+        else:
+            slots = (i for i, offset in enumerate(offsets) if device.is_on(offset))
+        for i in slots:
+            loads[i] += power
+    return LoadProfile((start + timedelta(minutes=i) for i in offsets), map(float, loads), step)
+
+
+def evaluate_schedule(request: OptimizationRequest, schedule: Schedule) -> SavingsResult:
+    """Validate a proposed schedule and compare its energy and costs with the original."""
+    schedule.validate(request.house, request.windows, request.period, request.step_minutes)
+    baseline = baseline_schedule(request)
+    start, end = (t.astimezone(UTC) for t in request.period)
+    step = timedelta(minutes=request.step_minutes)
+    for run in baseline:
+        if run.start - start < timedelta() or (run.start - start) % step or (
+                run.start + timedelta(minutes=run.duration) > end):
+            raise ScheduleConflictError(f'Original cycle for {run.device_id} is outside the grid')
+    before = calculate_cost(schedule_profile(request, baseline), request.tariff)
+    after = calculate_cost(schedule_profile(request, schedule), request.tariff)
+    saved = round(before.total_cost - after.total_cost, 2)
+    old_runs = {run.device_id: run for run in baseline}
+    moved = tuple((old_runs[r.device_id], r) for r in schedule if old_runs[r.device_id] != r)
+    return SavingsResult(before.total_cost, after.total_cost, saved,
+                         saved / before.total_cost * 100 if before.total_cost else 0.0,
+                         before.energy_kwh, after.energy_kwh, moved)
+
+
+def _schedule_choices(
+    request: OptimizationRequest, limit: int | None = None,
+) -> tuple[tuple[str, ...], list[list[tuple[Fraction, ScheduledRun]]]]:
+    house, step = request.house, request.step_minutes
+    Schedule().validate(house, request.windows, request.period, step, require_all=False)
+    start, end = (t.astimezone(UTC) for t in request.period)
+    horizon = (end - start) // timedelta(minutes=1)
+    devices = tuple(d.device_id for d in house.devices)
+    starts = []
+    for d in house.devices:
+        if not isinstance(d, CyclicDevice):
+            continue
+        window = request.windows.get(d.device_id)
+        lo = (window.earliest_minute + step - 1) // step * step if window else 0
+        hi = min(window.latest_minute, horizon - d.cycle_minutes) if window else (
+            horizon - d.cycle_minutes)
+        offsets = range(lo, hi + 1, step)
+        if not offsets or d.cycle_minutes % step:
+            raise ScheduleConflictError(f'No full cycle fits the allowed starts for {d.device_id}')
+        starts.append((d, offsets))
+    count = prod(len(offsets) for _, offsets in starts)
+    if limit is not None and count > limit:
+        raise SearchLimitError(f'{count} combinations exceed the exact limit of {limit}')
+    charge = [Fraction(str(request.tariff.rate_at(start + timedelta(minutes=i))))
+              * Fraction(step, 60) for i in range(0, horizon, step)]
+    prefix = list(accumulate(charge, initial=Fraction()))
+    choices = []
+    for d, offsets in sorted(starts, key=lambda entry: (len(entry[1]), entry[0].device_id)):
+        power = Fraction(str(d.power_kw))
+        duration = d.cycle_minutes // step
+        options = [
+            ((prefix[i // step + duration] - prefix[i // step]) * power,
+             ScheduledRun(d.device_id, start + timedelta(minutes=i), d.cycle_minutes))
+            for i in offsets
+        ]
+        choices.append(sorted(options, key=lambda entry: (entry[0], entry[1].start)))
+    return devices, choices
+
+
+def _valid_schedule(request: OptimizationRequest, schedule: Schedule,
+                    *, require_all: bool = True) -> bool:
+    try:
+        schedule.validate(request.house, request.windows, request.period, request.step_minutes,
+                          require_all=require_all)
+    except ScheduleConflictError:
+        return False
+    return True
+
+
+def _optimization_result(request: OptimizationRequest, schedule: Schedule) -> OptimizationResult:
+    baseline = baseline_schedule(request)
+    savings = evaluate_schedule(request, schedule)
+    if savings.savings_uah < 0 and _valid_schedule(request, baseline):
+        schedule, savings = baseline, evaluate_schedule(request, baseline)
+    return OptimizationResult(schedule, savings, baseline)
+
+
+def optimize_greedy(request: OptimizationRequest) -> OptimizationResult:
+    """Place the most constrained cycles first, using earliest start to break cost ties."""
+    devices, choices = _schedule_choices(request)
+    runs: list[ScheduledRun] = []
+    for options in choices:
+        for _, run in options:
+            candidate = Schedule([*runs, run], device_ids=devices)
+            if _valid_schedule(request, candidate, require_all=False):
+                runs.append(run)
+                break
+        else:
+            baseline = baseline_schedule(request)
+            if _valid_schedule(request, baseline):
+                return _optimization_result(request, baseline)
+            raise ScheduleConflictError('Greedy could not find a valid schedule')
+    return _optimization_result(request, Schedule(runs, device_ids=devices))
+
+
+def optimize_exact_small(request: OptimizationRequest, *,
+                         max_combinations: int = 10_000) -> OptimizationResult:
+    """Find the lowest exact charge on the finite grid within the search budget."""
+    if type(max_combinations) is not int or max_combinations < 1:
+        raise ValidationError('Exact search limit must be a positive integer')
+    devices, choices = _schedule_choices(request, max_combinations)
+    best = None
+    best_cost = None
+    for combination in product(*choices):
+        cost = sum(amount for amount, _ in combination)
+        if best_cost is not None and cost >= best_cost:
+            continue
+        candidate = Schedule((run for _, run in combination), device_ids=devices)
+        if _valid_schedule(request, candidate):
+            best, best_cost = candidate, cost
+    if best is None:
+        raise ScheduleConflictError('No valid schedule in the allowed start windows')
+    return _optimization_result(request, best)
 
 
 @dataclass(frozen=True)

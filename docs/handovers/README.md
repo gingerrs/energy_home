@@ -52,6 +52,16 @@
 | C — NumPy, накопичувальні суми й benchmark | Андрій | [HANDOVER-C.md](W5/HANDOVER-C.md) |
 | D — DataFrame-контракт, resample, rolling і календарні ознаки | Маргарита | [HANDOVER-D.md](W5/HANDOVER-D.md) |
 
+## W6
+
+| Роль | Автор | Документ |
+|---|---|---|
+| A — обмеження розкладу | Аня | [HANDOVER-A.md](W6/HANDOVER-A.md) |
+| B — сценарії та експорт результатів | Діана | [HANDOVER-B.md](W6/HANDOVER-B.md) |
+| C — оптимізація | Аня | [HANDOVER-C.md](W6/HANDOVER-C.md) |
+| D — зведені таблиці й порівняння розкладів | Андрій | [HANDOVER-D.md](W6/HANDOVER-D.md) |
+| E — оптимізація в GUI та CLI | Маргарита | [HANDOVER-E.md](W6/HANDOVER-E.md) |
+
 ## Наступні передачі
 
 Додавайте файли за схемою `docs/handovers/W<N>/HANDOVER-<роль>.md`. Вказуйте автора, наступного власника ролі, результат, команди перевірки та обмеження. Зберігайте передачі попередніх тижнів окремо.

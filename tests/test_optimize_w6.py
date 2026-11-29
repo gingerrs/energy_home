@@ -12,7 +12,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
 
-from energyhome import cli, core, ui
+from energyhome import cli, core, dataio, ui
 from energyhome.domain import (
     CyclicDevice, EnergyError, OptimizationRequest, OptimizationResult, SavingsResult, Schedule,
     ScheduledRun,
@@ -74,6 +74,16 @@ class TestOptimizationController(unittest.TestCase):
         self.assertIn('Метод: exact', text)
         self.assertIn('2026-10-06T00:00:00+00:00', text)
 
+    def test_limit_override_preserves_the_synthetic_marker(self) -> None:
+        def load(path: Path) -> OptimizationRequest:
+            request = dataio.load_scenario(path)
+            request.house.synthetic = True
+            return request
+
+        status, _ = self.run_ui(limit='4.5', load=load)
+        self.assertEqual(status, 'Оптимізацію завершено')
+        self.assertIs(self.calls[0][1].house.synthetic, True)
+
     def test_impossible_limit_and_search_limit_states_hide_the_table(self) -> None:
         status, text = self.run_ui('impossible.json')
         self.assertEqual(status, 'Неможливий розклад')
@@ -108,6 +118,14 @@ class TestOptimizeCommand(unittest.TestCase):
             self.assertEqual(cli.main(['optimize', '--scenario', missing, '--method', 'exact']), 1)
         with redirect_stdout(io.StringIO()), patch('sys.stderr', io.StringIO()):
             self.assertEqual(cli.main(['optimize', '--scenario', 'a.json', '--method', 'x']), 2)
+
+    def test_cli_runs_both_real_optimizers_on_a_scenario(self) -> None:
+        path = str(SCENARIOS / 'known_savings.json')
+        for method in ('greedy', 'exact'):
+            with self.subTest(method=method), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(['optimize', '--scenario', path, '--method', method]), 0)
+                self.assertIn('Економія: 4.00 UAH', out.getvalue())
+                self.assertIn('Енергія: 5.6000 → 5.6000 kWh', out.getvalue())
 
 
 if __name__ == '__main__':

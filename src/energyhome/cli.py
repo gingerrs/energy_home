@@ -7,11 +7,11 @@ import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .domain import (
-    CyclicDevice, EnergyError, EnergyMeter, House, OptimizationRequest, OptimizationResult,
+    EnergyError, EnergyMeter, House, OptimizationRequest, OptimizationResult,
     ScheduleConflictError, ScheduledRun, Tariff, TariffError, ValidationError, tariff_from_config,
 )
 from .infra import cache_profile, configure_logging, log_call, timed
@@ -156,11 +156,13 @@ def load_report(path: Path, tariff_id: str, config_path: Path | None = None,
 
 
 def optimization_status(error: Exception) -> str:
-    """Name the state shown for a failed optimization (search limit = core.SearchLimitError)."""
+    """Name the state shown for a failed optimization."""
+    from .core import SearchLimitError
+
+    if isinstance(error, SearchLimitError):
+        return 'Перевищено межу перебору exact'
     if isinstance(error, (ScheduleConflictError, ValidationError)):
         return 'Неможливий розклад'
-    if type(error).__name__ == 'SearchLimitError':
-        return 'Перевищено межу перебору exact'
     return 'Помилка'
 
 
@@ -170,21 +172,20 @@ def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
                       ) -> str:
     """Optimize one scenario with core and render the old and new schedules with savings."""
     from . import core, dataio
+    from .analytics import compare_schedule_summary
 
-    load = load or getattr(dataio, 'load_scenario', None)
-    optimizer = (optimizers or {}).get(method) or getattr(core, OPTIMIZERS[method], None)
-    if load is None or optimizer is None:
-        missing = 'dataio.load_scenario' if load is None else f'core.{OPTIMIZERS[method]}'
-        raise EnergyError(f'Ще не інтегровано: {missing}')
+    load = load or dataio.load_scenario
+    optimizer = (optimizers or {}).get(method) or getattr(core, OPTIMIZERS[method])
     request = load(path)
     if limit_kw is not None:
         old = request.house
         meter = EnergyMeter(old.meter.meter_id, limit_kw)
-        request = replace(request, house=House(old.house_id, meter, old.devices))
+        request = replace(request, house=House(
+            old.house_id, meter, old.devices, synthetic=old.synthetic,
+        ))
     result = optimizer(request)
-    baseline = [ScheduledRun(d.device_id, request.period[0] + timedelta(minutes=d.start_minute),
-                             d.cycle_minutes) for d in request.house.devices
-                if isinstance(d, CyclicDevice)]
+    baseline = (result.baseline_schedule if result.baseline_schedule is not None
+                else core.baseline_schedule(request))
     windows = ', '.join(f'{d} {w.earliest_minute}–{w.latest_minute}'
                         for d, w in request.windows.items())
     lines = [f'Метод: {method}; ліміт будинку: {request.house.meter.max_power_kw} kW',
@@ -193,7 +194,15 @@ def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
         lines.append(f'{title}:')
         lines += [f'  {r.device_id}: {r.start.isoformat()} ({r.duration} хв)' for r in runs]
     s = result.savings
+    summary = compare_schedule_summary(
+        core.schedule_profile(request, baseline),
+        core.schedule_profile(request, result.schedule),
+        s,
+    )
+    before, after = summary.loc['before'], summary.loc['after']
     lines += [f'Вартість: {s.baseline_cost_uah:.2f} → {s.optimized_cost_uah:.2f} UAH',
+              f'Енергія: {before.energy_kwh:.4f} → {after.energy_kwh:.4f} kWh',
+              f'Пік: {before.peak_kw:g} → {after.peak_kw:g} kW',
               f'Економія: {s.savings_uah:.2f} UAH ({s.savings_percent:.1f}%)']
     return '\n'.join(lines)
 
