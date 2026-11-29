@@ -2,6 +2,7 @@ import csv
 import gzip
 import io
 import json
+import os
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator
@@ -17,6 +18,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
     CyclicDevice, EnergyError, FixedDevice, LoadProfile, MeterDataError, MeterReading,
+    House, OptimizationRequest, OptimizationResult, Schedule, ValidationError,
+    tariffs_from_dict,
 )
 
 
@@ -494,3 +497,74 @@ def load_domain_json(path: Path | str) -> dict[str, object]:
     if not isinstance(data, dict):
         raise DataImporterError("Кореневий елемент JSON має бути об'єктом (dict)")
     return data
+
+def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
+    """Атомарно записує JSON-словник через тимчасовий файл без втрати попередніх даних."""
+    if not isinstance(payload, dict):
+        raise DataImporterError("Очікується словник доменних даних")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+    except (TypeError, ValueError, OSError) as err:
+        tmp_path.unlink(missing_ok=True)
+        raise DataImporterError(f"Помилка атомарного запису {target}: {err}") from err
+    return target
+
+
+def load_scenario(path: Path | str) -> OptimizationRequest:
+    """Читає JSON-сценарій (House, Tariff, period) за schema_version=1."""
+    data = load_domain_json(path)
+    req = {"schema_version", "house", "tariff_id", "tariffs", "period", "step_minutes"}
+    if (data.get("schema_version") != 1 or not req.issubset(data.keys())
+            or not set(data.keys()).issubset(req | {"windows", "description"})):
+        raise DataImporterError("Некоректна версія схеми або набір полів сценарію")
+    if "windows" in data and not isinstance(data["windows"], dict):
+        raise DataImporterError("Поле windows має бути об'єктом (dict)")
+    try:
+        house = House.from_dict(data["house"])
+        tariffs = tariffs_from_dict(data["tariffs"])
+        tariff = tariffs[data["tariff_id"]]
+        period = data["period"]
+        if not isinstance(period, list) or len(period) != 2:
+            raise DataImporterError("Поле period має містити список [start, end]")
+        start, end = (datetime.fromisoformat(x) for x in period)
+        step = data["step_minutes"]
+        if (start.utcoffset() is None or end.utcoffset() is None or end <= start
+                or type(step) is not int or step <= 0):
+            raise DataImporterError("Некоректний період або step_minutes у сценарії")
+        return OptimizationRequest(house, tariff, (start, end), step)
+    except (ValidationError, KeyError, ValueError, TypeError) as err:
+        raise DataImporterError(f"Помилка валідації сценарію: {err}") from err
+
+
+def save_schedule(
+    path: Path | str, schedule: Schedule, *, timezone_name: str = "UTC",
+    device_ids: Iterable[str] | None = None,
+) -> Path:
+    """Атомарно зберігає розклад у JSON із зазначенням одиниць і часової зони."""
+    payload = schedule.to_dict(device_ids=device_ids)
+    payload["units"] = {"duration": "minutes", "timezone": timezone_name}
+    return _atomic_write_json(path, payload)
+
+
+def save_results(
+    path: Path | str, result: OptimizationResult, *, timezone_name: str = "UTC",
+) -> Path:
+    """Атомарно зберігає оптимізований розклад і економію у JSON."""
+    s = result.savings
+    return _atomic_write_json(path, {
+        "schema_version": 1,
+        "type": "optimization_result",
+        "timezone": timezone_name,
+        "units": {"power": "kW", "energy": "kWh", "currency": "UAH", "duration": "minutes"},
+        "schedule": result.schedule.to_dict(),
+        "savings": {
+            "baseline_cost_uah": s.baseline_cost_uah,
+            "optimized_cost_uah": s.optimized_cost_uah,
+            "savings_uah": s.savings_uah,
+            "savings_percent": s.savings_percent,
+        },
+    })
