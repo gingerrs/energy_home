@@ -4,7 +4,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from math import isfinite
+from types import MappingProxyType
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -24,7 +26,7 @@ class TariffError(EnergyError):
     """Invalid tariff configuration or timestamp."""
 
 
-class ScheduleConflictError(EnergyError):
+class ScheduleConflictError(ValidationError):
     """A scheduled run conflicts with a scheduling constraint."""
 
 
@@ -569,6 +571,20 @@ def tariffs_from_dict(data: Mapping[str, object]) -> TariffRegistry:
     return TariffRegistry(tariffs, synthetic=data['synthetic'], schema=data.get('$schema'))
 
 @dataclass(frozen=True)
+class AllowedWindow:
+    """Inclusive range of start minutes elapsed since the horizon begins."""
+
+    earliest_minute: int
+    latest_minute: int
+
+    def __post_init__(self) -> None:
+        _check_minutes(self.earliest_minute, 'Earliest start', allow_zero=True)
+        _check_minutes(self.latest_minute, 'Latest start', allow_zero=True)
+        if self.earliest_minute > self.latest_minute:
+            raise ValidationError('Earliest start must not follow latest start')
+
+
+@dataclass(frozen=True)
 class ScheduledRun:
     """One device start in UTC and a positive duration in minutes."""
 
@@ -613,6 +629,70 @@ class Schedule:
     def __repr__(self) -> str:
         return f'Schedule(runs={len(self._runs)})'
 
+    def validate(self, house: House, windows: Mapping[str, AllowedWindow],
+                 period: tuple[datetime, datetime], step_minutes: int,
+                 *, require_all: bool = True) -> None:
+        """Validate the UTC grid, complete cycles, allowed starts and combined house load."""
+        _check_minutes(step_minutes, 'Step')
+        if not isinstance(period, (tuple, list)) or len(period) != 2 or any(
+                not isinstance(t, datetime) or t.utcoffset() is None for t in period):
+            raise ValidationError('Horizon requires two timezone-aware boundaries')
+        start, end = (t.astimezone(timezone.utc) for t in period)
+        minute = timedelta(minutes=1)
+        horizon, remainder = divmod(end - start, minute)
+        if horizon <= 0 or remainder or horizon % step_minutes:
+            raise ValidationError('Horizon must contain a positive whole number of steps')
+
+        cycles = {d.device_id: d for d in house.devices if isinstance(d, CyclicDevice)}
+        if not isinstance(windows, Mapping):
+            raise ValidationError('Windows must map device IDs to allowed windows')
+        for device_id, window in windows.items():
+            if device_id not in cycles or not isinstance(window, AllowedWindow):
+                raise ValidationError(f'Invalid allowed window for {device_id!r}')
+
+        scheduled: set[str] = set()
+        starts: dict[int, list[str]] = {}
+        ends: dict[int, list[str]] = {}
+        for run in self:
+            device_id = run.device_id
+            label = f'{device_id} at {run.start.isoformat()}'
+            if device_id not in cycles or device_id in scheduled:
+                raise ScheduleConflictError(f'Unexpected or repeated cycle for {label}')
+            offset, remainder = divmod(run.start - start, minute)
+            if offset < 0 or offset + run.duration > horizon:
+                raise ScheduleConflictError(f'Cycle is outside the horizon for {label}')
+            if remainder or offset % step_minutes or run.duration % step_minutes:
+                raise ScheduleConflictError(f'Cycle is off the interval grid for {label}')
+            if run.duration != cycles[device_id].cycle_minutes:
+                raise ScheduleConflictError(f'Cycle duration changed for {label}')
+            window = windows.get(device_id)
+            if window and not window.earliest_minute <= offset <= window.latest_minute:
+                raise ScheduleConflictError(f'Start is outside the allowed window for {label}')
+            scheduled.add(device_id)
+            starts.setdefault(offset, []).append(device_id)
+            ends.setdefault(offset + run.duration, []).append(device_id)
+        if require_all and (missing := sorted(cycles.keys() - scheduled)):
+            raise ScheduleConflictError(f'Missing cycles for {missing} from {start.isoformat()}')
+
+        self._validate_power(house, start, horizon, starts, ends)
+
+    @staticmethod
+    def _validate_power(house: House, start: datetime, horizon: int,
+                        starts: Mapping[int, list[str]], ends: Mapping[int, list[str]]) -> None:
+        """Check each possible onset of load, including unscheduled device models."""
+        active = {d.device_id for d in house.devices if isinstance(d, FixedDevice)}
+        varying = [d for d in house.devices if not isinstance(d, (FixedDevice, CyclicDevice))]
+        powers = {d.device_id: Fraction(str(d.power_kw)) for d in house.devices}
+        limit = Fraction(str(house.meter.max_power_kw))
+        for offset in range(horizon) if varying else sorted({0, *starts, *ends} - {horizon}):
+            active.difference_update(ends.get(offset, ()))
+            active.update(starts.get(offset, ()))
+            powered = active.union(d.device_id for d in varying if d.is_on(offset))
+            if sum(powers[device_id] for device_id in powered) > limit:
+                moment = start + timedelta(minutes=offset)
+                devices = ', '.join(sorted(powered))
+                raise ScheduleConflictError(f'House power limit exceeded at {moment}: {devices}')
+
     def to_dict(self, device_ids: Iterable[str] | None = None) -> dict[str, object]:
         """Serialize schedule and device registry to a versioned dictionary."""
         known = (self._device_ids if device_ids is None
@@ -646,22 +726,29 @@ class Schedule:
 
 @dataclass(frozen=True)
 class SavingsResult:
-    """Monetary comparison of baseline and optimized runs."""
+    """Compare cost and energy and record the before/after pairs of moved runs."""
 
     baseline_cost_uah: float
     optimized_cost_uah: float
     savings_uah: float
     savings_percent: float
+    baseline_energy_kwh: float | None = None
+    optimized_energy_kwh: float | None = None
+    moved_runs: tuple[tuple[ScheduledRun, ScheduledRun], ...] = ()
 
 
 @dataclass(frozen=True)
 class OptimizationRequest:
-    """Inputs for a future scheduler; period boundaries are interval starts/ends."""
+    """Scheduler inputs with a half-open horizon and per-device start windows."""
 
     house: House
     tariff: Tariff
     period: tuple[datetime, datetime]
     step_minutes: int = 60
+    windows: Mapping[str, AllowedWindow] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'windows', MappingProxyType(dict(self.windows)))
 
 
 @dataclass(frozen=True)

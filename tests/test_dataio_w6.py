@@ -1,6 +1,8 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 from energyhome.dataio import (
@@ -12,9 +14,13 @@ from energyhome.dataio import (
     save_schedule,
 )
 from energyhome.domain import (
+    AllowedWindow,
+    EnergyMeter,
+    House,
     OptimizationResult,
     SavingsResult,
     Schedule,
+    ScheduleConflictError,
     ScheduledRun,
 )
 
@@ -51,6 +57,25 @@ class TestDataIOW6(unittest.TestCase):
                 with self.assertRaises(DataImporterError):
                     load_scenario(path)
 
+    def test_loaded_window_limits_start_and_leaves_room_for_a_complete_cycle(self) -> None:
+        request = load_scenario("config/scenarios/impossible.json")
+        self.assertEqual(request.windows, {"heavy_boiler": AllowedWindow(0, 60)})
+        start, _ = request.period
+        last_allowed = ScheduledRun("heavy_boiler", start + timedelta(minutes=60), 120)
+        schedule = Schedule([last_allowed], device_ids=["heavy_boiler"])
+        with self.assertRaisesRegex(ScheduleConflictError, "power limit"):
+            schedule.validate(request.house, request.windows, request.period, request.step_minutes)
+
+        house = request.house
+        meter = EnergyMeter(house.meter.meter_id, 6)
+        request = replace(request, house=House(house.house_id, meter, house.devices))
+        schedule.validate(request.house, request.windows, request.period, request.step_minutes)
+
+        too_late = ScheduledRun("heavy_boiler", start + timedelta(minutes=120), 120)
+        schedule = Schedule([too_late], device_ids=["heavy_boiler"])
+        with self.assertRaisesRegex(ScheduleConflictError, "outside the allowed window"):
+            schedule.validate(request.house, request.windows, request.period, request.step_minutes)
+
     def test_unknown_schema_version_and_root_fields(self) -> None:
         base = load_domain_json(Path("config/scenarios/no_savings.json"))
         missing = {k: v for k, v in base.items() if k != "period"}
@@ -70,6 +95,8 @@ class TestDataIOW6(unittest.TestCase):
             dict(base, tariff_id="unknown"),
             dict(base, period=["2026-10-05T06:00:00+00:00", "2026-10-05T00:00:00+00:00"]),
             dict(base, step_minutes=0),
+            dict(base, windows={"washer": {"earliest_minute": 60, "latest_minute": 0}}),
+            dict(base, windows={"washer": {"earliest_minute": 0}}),
         ]
 
         with tempfile.TemporaryDirectory() as tmpdir:

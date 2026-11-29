@@ -17,8 +17,8 @@ from typing import TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
-    CyclicDevice, EnergyError, FixedDevice, LoadProfile, MeterDataError, MeterReading,
-    House, OptimizationRequest, OptimizationResult, Schedule, ValidationError,
+    AllowedWindow, CyclicDevice, EnergyError, FixedDevice, House, LoadProfile, MeterDataError,
+    MeterReading, OptimizationRequest, OptimizationResult, Schedule, ValidationError,
     tariffs_from_dict,
 )
 
@@ -515,13 +515,14 @@ def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
 
 
 def load_scenario(path: Path | str) -> OptimizationRequest:
-    """Читає JSON-сценарій (House, Tariff, period) за schema_version=1."""
+    """Читає JSON-сценарій і дозволені вікна запуску за schema_version=1."""
     data = load_domain_json(path)
     req = {"schema_version", "house", "tariff_id", "tariffs", "period", "step_minutes"}
     if (data.get("schema_version") != 1 or not req.issubset(data.keys())
             or not set(data.keys()).issubset(req | {"windows", "description"})):
         raise DataImporterError("Некоректна версія схеми або набір полів сценарію")
-    if "windows" in data and not isinstance(data["windows"], dict):
+    raw_windows = data.get("windows", {})
+    if not isinstance(raw_windows, dict):
         raise DataImporterError("Поле windows має бути об'єктом (dict)")
     try:
         house = House.from_dict(data["house"])
@@ -535,7 +536,8 @@ def load_scenario(path: Path | str) -> OptimizationRequest:
         if (start.utcoffset() is None or end.utcoffset() is None or end <= start
                 or type(step) is not int or step <= 0):
             raise DataImporterError("Некоректний період або step_minutes у сценарії")
-        return OptimizationRequest(house, tariff, (start, end), step)
+        windows = {device_id: AllowedWindow(**bounds) for device_id, bounds in raw_windows.items()}
+        return OptimizationRequest(house, tariff, (start, end), step, windows=windows)
     except (ValidationError, KeyError, ValueError, TypeError) as err:
         raise DataImporterError(f"Помилка валідації сценарію: {err}") from err
 
