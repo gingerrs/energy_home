@@ -6,7 +6,7 @@ import argparse
 import json
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import fields, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -174,7 +174,8 @@ def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
     load = load or getattr(dataio, 'load_scenario', None)
     optimizer = (optimizers or {}).get(method) or getattr(core, OPTIMIZERS[method], None)
     if load is None or optimizer is None:
-        raise EnergyError(f'Not integrated yet: dataio.load_scenario or core.{OPTIMIZERS[method]}')
+        missing = 'dataio.load_scenario' if load is None else f'core.{OPTIMIZERS[method]}'
+        raise EnergyError(f'Ще не інтегровано: {missing}')
     request = load(path)
     if limit_kw is not None:
         old = request.house
@@ -184,11 +185,16 @@ def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
     baseline = [ScheduledRun(d.device_id, request.period[0] + timedelta(minutes=d.start_minute),
                              d.cycle_minutes) for d in request.house.devices
                 if isinstance(d, CyclicDevice)]
-    lines = [f'Метод: {method}; ліміт будинку: {request.house.meter.max_power_kw} kW']
+    windows = ', '.join(f'{d} {w.earliest_minute}–{w.latest_minute}'
+                        for d, w in request.windows.items())
+    lines = [f'Метод: {method}; ліміт будинку: {request.house.meter.max_power_kw} kW',
+             f'Вікна старту, хв від початку періоду: {windows or "не задано"}']
     for title, runs in (('Початковий розклад', baseline), ('Новий розклад', result.schedule)):
         lines.append(f'{title}:')
         lines += [f'  {r.device_id}: {r.start.isoformat()} ({r.duration} хв)' for r in runs]
-    lines += [f'{f.name}: {getattr(result.savings, f.name)}' for f in fields(result.savings)]
+    s = result.savings
+    lines += [f'Вартість: {s.baseline_cost_uah:.2f} → {s.optimized_cost_uah:.2f} UAH',
+              f'Економія: {s.savings_uah:.2f} UAH ({s.savings_percent:.1f}%)']
     return '\n'.join(lines)
 
 

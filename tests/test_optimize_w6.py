@@ -1,91 +1,100 @@
-"""W6-E: optimization controller and CLI with stand-in W6-B/W6-C functions."""
+"""W6-E: optimization controller and CLI on the real W6-B scenarios.
+
+Scenarios are loaded by the real `dataio.load_scenario` (W6-B) and checked by the
+real `Schedule.validate` (W6-A). Only the W6-C optimizer is a stand-in until it lands.
+"""
 
 import io
-import json
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
 
 from energyhome import cli, core, ui
 from energyhome.domain import (
-    CyclicDevice, EnergyMeter, FixedDevice, House, OptimizationRequest, OptimizationResult,
-    SavingsResult, Schedule, ScheduleConflictError, ScheduledRun, tariff_from_config,
+    CyclicDevice, EnergyError, OptimizationRequest, OptimizationResult, SavingsResult, Schedule,
+    ScheduledRun,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-START = datetime(2026, 1, 15, tzinfo=timezone.utc)
+SCENARIOS = Path(__file__).resolve().parents[1] / 'config' / 'scenarios'
 
 
-def small_request() -> OptimizationRequest:
-    """A washer that starts at 01:00 for 90 minutes next to a fixed base load."""
-    registry = json.loads((ROOT / 'config/tariffs.json').read_text(encoding='utf-8'))['tariffs']
-    house = House('demo', EnergyMeter('meter', 5.0),
-                  [FixedDevice('router', 0.05), CyclicDevice('washer', 1.8, 90, 60)])
-    return OptimizationRequest(house, tariff_from_config('two_zone', registry),
-                               (START, START + timedelta(days=1)), 15)
+def baseline(request: OptimizationRequest) -> Schedule:
+    """Cycles at their configured start minutes, as the scenario describes them."""
+    start = request.period[0]
+    runs = [ScheduledRun(d.device_id, start + timedelta(minutes=d.start_minute), d.cycle_minutes)
+            for d in request.house.devices if isinstance(d, CyclicDevice)]
+    return Schedule(runs, device_ids=[d.device_id for d in request.house.devices])
 
 
 class TestOptimizationController(unittest.TestCase):
     def setUp(self) -> None:
-        self.requests: list[tuple[str, OptimizationRequest]] = []
+        self.calls: list[tuple[str, OptimizationRequest]] = []
         self.results: SimpleQueue[tuple[str, str]] = SimpleQueue()
 
-    def optimizer(self, name: str, hour: int):
+    def stand_in(self, name: str, offset: int):
+        """W6-C stand-in: move the washer to `offset` minutes and validate with W6-A."""
         def optimize(request: OptimizationRequest) -> OptimizationResult:
-            self.requests.append((name, request))
-            run = ScheduledRun('washer', START + timedelta(hours=hour), 90)
-            return OptimizationResult(Schedule([run], device_ids=['router', 'washer']),
-                                      SavingsResult(4.05, 2.03, 2.02, 49.88))
+            self.calls.append((name, request))
+            baseline(request).validate(request.house, request.windows, request.period,
+                                       request.step_minutes)
+            run = ScheduledRun('washer', request.period[0] + timedelta(minutes=offset), 60)
+            schedule = Schedule([run], device_ids=[d.device_id for d in request.house.devices])
+            schedule.validate(request.house, request.windows, request.period,
+                              request.step_minutes)
+            # Washer only, from the scenario description: 2 kWh at 4.0 -> 2.0 UAH/kWh.
+            return OptimizationResult(schedule, SavingsResult(8.0, 4.0, 4.0, 50.0, 2.0, 2.0))
         return optimize
 
-    def run_ui(self, method: str = 'greedy', limit: str = '', scenario: str = 'small.json',
-            **injected: object) -> tuple[str, str]:
-        injected.setdefault('load', lambda _path: small_request())
-        injected.setdefault('optimizers', {'greedy': self.optimizer('greedy', 22),
-                                           'exact': self.optimizer('exact', 23)})
-        ui._run_optimization(self.results, scenario, method, limit, **injected)
+    def run_ui(self, scenario: str = 'known_savings.json', method: str = 'greedy',
+               limit: str = '', **injected: object) -> tuple[str, str]:
+        injected.setdefault('optimizers', {'greedy': self.stand_in('greedy', 660),
+                                           'exact': self.stand_in('exact', 720)})
+        path = str(SCENARIOS / scenario) if scenario else ''
+        ui._run_optimization(self.results, path, method, limit, **injected)
         return self.results.get_nowait()
 
-    def test_controller_passes_limit_and_shows_both_schedules(self) -> None:
-        status, text = self.run_ui(limit='3.5')
+    def test_real_fixture_windows_limit_and_both_schedules(self) -> None:
+        status, text = self.run_ui(limit='4.5')
         self.assertEqual(status, 'Оптимізацію завершено')
-        name, request = self.requests[0]
-        self.assertEqual((name, request.house.meter.max_power_kw), ('greedy', 3.5))
-        self.assertEqual([d.device_id for d in request.house.devices], ['router', 'washer'])
-        self.assertIn('Початковий розклад:\n  washer: 2026-01-15T01:00:00+00:00 (90 хв)', text)
-        self.assertIn('Новий розклад:\n  washer: 2026-01-15T22:00:00+00:00 (90 хв)', text)
-        self.assertIn('savings_uah: 2.02', text)
+        name, request = self.calls[0]
+        self.assertEqual((name, request.house.meter.max_power_kw), ('greedy', 4.5))
+        self.assertEqual(dict(request.windows)['washer'].latest_minute, 900)
+        self.assertIn('Вікна старту, хв від початку періоду: washer 0–900', text)
+        self.assertIn('Початковий розклад:\n  washer: 2026-10-05T12:00:00+00:00 (60 хв)', text)
+        self.assertIn('Новий розклад:\n  washer: 2026-10-05T23:00:00+00:00 (60 хв)', text)
+        self.assertIn('Економія: 4.00 UAH (50.0%)', text)
 
     def test_method_choice_changes_the_call(self) -> None:
-        self.run_ui('greedy')
-        status, text = self.run_ui('exact')
-        self.assertEqual([name for name, _ in self.requests], ['greedy', 'exact'])
+        self.run_ui(method='greedy')
+        status, text = self.run_ui(method='exact')
+        self.assertEqual([name for name, _ in self.calls], ['greedy', 'exact'])
         self.assertIn('Метод: exact', text)
-        self.assertIn('23:00:00', text)
+        self.assertIn('2026-10-06T00:00:00+00:00', text)
 
-    def test_infeasible_and_search_limit_states_hide_the_table(self) -> None:
-        def infeasible(_request: OptimizationRequest) -> OptimizationResult:
-            raise ScheduleConflictError('washer exceeds the 5.0 kW limit at 22:00')
-
-        status, text = self.run_ui(optimizers={'greedy': infeasible})
+    def test_impossible_limit_and_search_limit_states_hide_the_table(self) -> None:
+        status, text = self.run_ui('impossible.json')
         self.assertEqual(status, 'Неможливий розклад')
-        self.assertIn('washer exceeds', text)
+        self.assertIn('House power limit exceeded', text)
+        self.assertNotIn('Новий розклад', text)
+        status, text = self.run_ui(limit='2.1')  # fridge 0.2 + washer 2.0 > 2.1 kW
+        self.assertEqual(status, 'Неможливий розклад')
         self.assertNotIn('Новий розклад', text)
 
-        class SearchLimitError(cli.EnergyError):
+        class SearchLimitError(EnergyError):
             pass
 
         def too_big(_request: OptimizationRequest) -> OptimizationResult:
             raise SearchLimitError('120000 combinations > 10000')
 
         with patch.object(core, 'SearchLimitError', SearchLimitError, create=True):
-            status, _ = self.run_ui('exact', optimizers={'exact': too_big})
+            status, _ = self.run_ui(method='exact', optimizers={'exact': too_big})
         self.assertEqual(status, 'Перевищено межу перебору exact')
         self.assertEqual(self.run_ui(limit='abc')[0], 'Помилка')
-        self.assertEqual(self.run_ui(scenario='')[1], 'Виберіть файл сценарію (JSON).')
+        self.assertEqual(self.run_ui('missing.json')[0], 'Помилка')
+        self.assertEqual(self.run_ui('')[1], 'Виберіть файл сценарію (JSON).')
 
 
 class TestOptimizeCommand(unittest.TestCase):
@@ -94,10 +103,9 @@ class TestOptimizeCommand(unittest.TestCase):
         with patch.object(cli, 'optimize_scenario', fake), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(['optimize', '--scenario', 'small.json']), 0)
         self.assertIn('Новий розклад', out.getvalue())
-        with self.assertLogs('energyhome.cli', 'ERROR') as logs:
-            self.assertEqual(cli.main(['optimize', '--scenario', 'missing.json',
-                                       '--method', 'exact']), 1)
-        self.assertIn('core.optimize_exact_small', logs.output[0])
+        with self.assertLogs('energyhome.cli', 'ERROR'):
+            missing = str(SCENARIOS / 'missing.json')
+            self.assertEqual(cli.main(['optimize', '--scenario', missing, '--method', 'exact']), 1)
         with redirect_stdout(io.StringIO()), patch('sys.stderr', io.StringIO()):
             self.assertEqual(cli.main(['optimize', '--scenario', 'a.json', '--method', 'x']), 2)
 

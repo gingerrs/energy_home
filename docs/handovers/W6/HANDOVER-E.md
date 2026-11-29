@@ -1,9 +1,10 @@
 # Передача W6-E — оптимізація в GUI та CLI
 
-Авторка: Маргарита. Reviewer: @ass aa. Наступний власник ролі E: _вказати_.
+Авторка: Маргарита. Reviewer: Андрій. Наступний власник ролі E: Андрій.
 Завдання: W6-E. Покриття: R01, R02, R10, R12.
-Гілка `marharyta/w6`, база — `anna/w5` (коміт `96343ef`, GUI з W5-E), ціль PR — `main`
-після злиття W5-E.
+Гілка `marharyta/w6`, ціль PR — `main`. База — `anna/w6-b-windows` (коміт `f433ed1`):
+це `main` з W5 (`8ff9dca`) плюс W6-A (`Schedule.validate`, `AllowedWindow`) і W6-B
+(`load_scenario`, `config/scenarios/`), поки їх не злито.
 
 ## Результат
 
@@ -15,25 +16,27 @@
   - у вікні звіту з'явилися поля «Сценарій (JSON)» і «Ліміт будинку, kW», вибір
     `greedy`/`exact` і кнопка **Оптимізувати**;
   - контролер `_run_optimization` без Tk.
-- `tests/test_optimize_w6.py` — 4 нові unittest.
+- `tests/test_optimize_w6.py` — 4 нові unittest на справжніх сценаріях W6-B.
 
-Нового коду в `cli.py` і `ui.py` — 84 непорожні рядки разом з імпортами й docstrings.
-Правил оптимізації тут немає. GUI і CLI викликають ту саму `optimize_scenario`, а вона
-викликає оптимізатор C.
+77 рядків власного коду. Разом з імпортами й docstrings — 89 непорожніх рядків. Правил
+розкладу тут немає. GUI і CLI викликають ту саму `optimize_scenario`. Сценарій читає
+`dataio.load_scenario` (B), обмеження перевіряє `Schedule.validate` (A), розклад шукає
+оптимізатор C.
 
 ## Як це працює
 
-1. `optimize_scenario` завантажує сценарій функцією `dataio.load_scenario(path)` з W6-B
-   і отримує `OptimizationRequest`.
-2. Якщо у формі задано ліміт, будинок перебудовується з новим `EnergyMeter`. Прилади й
-   решта запиту не змінюються.
+1. `load_scenario(path)` (W6-B) повертає `OptimizationRequest` з будинком, тарифом,
+   періодом, кроком і `windows: {device_id: AllowedWindow}`.
+2. Якщо у формі задано ліміт, будинок перебудовується з новим `EnergyMeter`. Прилади,
+   вікна й решта запиту не змінюються.
 3. Метод вибирає функцію з `core`: `greedy` → `optimize_greedy`, `exact` →
-   `optimize_exact_small` (W6-C). Повертається `OptimizationResult`.
+   `optimize_exact_small`. Повертається `OptimizationResult`.
 4. Текст результату:
-   - **початковий розклад** — запуски `CyclicDevice` з їхнім `start_minute` від початку
-     періоду;
+   - метод і ліміт;
+   - вікна старту (хвилини від початку періоду);
+   - **початковий розклад** — `CyclicDevice` з їхнім `start_minute`;
    - **новий розклад** — `result.schedule`;
-   - усі поля `SavingsResult` по рядку, тож нові поля з W6-A/C покажуться самі.
+   - вартість до → після й економія в UAH і %, з `SavingsResult`.
 
 Кнопка працює у фоновому потоці, як звіт W5-E. Поки триває оптимізація, усі поля й кнопки
 заблоковані, а вікно відповідає й показує стан «Оптимізація…».
@@ -43,29 +46,27 @@
 | Ситуація | Стан у GUI | CLI |
 |---|---|---|
 | успіх | «Оптимізацію завершено» + обидва розклади й економія | stdout, код 0 |
-| `ScheduleConflictError` / `ValidationError` | «Неможливий розклад» + повідомлення A/C, без таблиці | stderr, код 1 |
-| помилка класу `SearchLimitError` | «Перевищено межу перебору exact» | stderr, код 1 |
-| інша `EnergyError`, нечисловий ліміт, немає файлу | «Помилка» + текст | stderr, код 1 |
+| `ScheduleConflictError` / `ValidationError` (A/C) | «Неможливий розклад» + повідомлення, без таблиці | stderr, код 1 |
+| помилка класу `SearchLimitError` (C) | «Перевищено межу перебору exact» | stderr, код 1 |
+| `DataImporterError` (B), нечисловий ліміт, немає файлу | «Помилка» + текст | stderr, код 1 |
+| оптимізатор C ще не злитий | «Помилка: Ще не інтегровано: core.optimize_…» | stderr, код 1 |
 | невідомий `--method` або немає `--scenario` | — | argparse, код 2 |
 
 Таблиця з'являється лише після успіху, тож неможливий сценарій ніколи не показується як
 «успішний» порожній розклад.
 
-## Що чекаю від інших ролей (пропозиція API на погодження всіма п'ятьма)
+## Стан інтеграції
 
-Цих функцій ще немає ні в `main`, ні в гілках, тому W6-E підключається до них за назвами
-з карток:
+| Роль | Що використовує W6-E | Стан |
+|---|---|---|
+| W6-A | `AllowedWindow`, `Schedule.validate`, `ScheduleConflictError ⊂ ValidationError` | у базі гілки; тести використовують справжній validate |
+| W6-B | `dataio.load_scenario`, `config/scenarios/*.json` | у базі гілки; тести читають справжні файли |
+| W6-C | `core.optimize_greedy`, `core.optimize_exact_small`, `SearchLimitError` | **ще немає в жодній гілці** |
+| W6-D | `compare_schedule_summary(before, after, savings)` | у гілці `feature/andrii-w6-D-pivots`; поки не підключено |
 
-- **W6-B:** `dataio.load_scenario(path) -> OptimizationRequest`.
-- **W6-C:** `core.optimize_greedy(request)` і `core.optimize_exact_small(request)`, обидві
-  `-> OptimizationResult`. Для перевищення межі перебору — клас помилки з назвою
-  `SearchLimitError` (нащадок `EnergyError`).
-- **W6-A:** вікна запуску (`AllowedWindow`) — усередині `OptimizationRequest`, який будує
-  B. Порушення дають `ScheduleConflictError` або `ValidationError` з `device_id`.
-
-Поки їх немає, `optimize` чесно відповідає `Not integrated yet: dataio.load_scenario or
-core.optimize_greedy` з кодом 1. Якщо назви чи параметри в C/B вийдуть інші, треба змінити
-лише словник `OPTIMIZERS` і два рядки з `getattr` у `optimize_scenario`.
+Коли W6-C з'явиться під цими назвами, `optimize` запрацює без змін у коді. Якщо назви
+будуть інші, треба змінити лише словник `OPTIMIZERS` у `cli.py`. Таблицю before/after
+з `compare_schedule_summary` варто показати, коли C дасть профілі до й після.
 
 ## Відтворення
 
@@ -74,37 +75,38 @@ Python 3.11+, з кореня репозиторію (Windows: `$env:PYTHONPATH=
 ```sh
 PYTHONPATH=src python -m unittest tests/test_optimize_w6.py -v
 PYTHONPATH=src python -m unittest discover -s tests
-python -m energyhome optimize --scenario data/demo/scenario_small.json --method exact
+python -m energyhome optimize --scenario config/scenarios/known_savings.json --method exact
 python -m energyhome gui
 ```
 
-На базі `anna/w5` пройшли 261 тест: 4 нові, 1 пропущений тест GUI без дисплея.
-Останні дві команди запрацюють після інтеграції W6-B і W6-C. Шлях до файлу сценарію —
-приклад, точну назву дасть W6-B.
+Пройшли всі 312 тестів: 4 нові, 1 пропущений тест GUI без дисплея. До злиття W6-C третя
+команда відповідає «Ще не інтегровано: core.optimize_exact_small» з кодом 1.
 
-Тести підставляють оптимізатор і завантажувач через параметри `optimizers=` і `load=`, а
-`House`, `Schedule`, `SavingsResult` і тарифи — справжні:
+Тести читають справжні `known_savings.json` і `impossible.json` через `load_scenario`.
+Замість W6-C стоїть заміна, яка ставить пральну машину на інший час і перевіряє розклад
+справжнім `Schedule.validate`:
 
-- контролер передає ліміт 3.5 kW, зберігає прилади й показує початковий запуск
-  `washer` о 01:00 та новий о 22:00, а також `savings_uah`;
+- **реальний fixture:** ліміт 4.5 kW доходить до оптимізатора, вікно `washer 0–900`
+  з файлу не губиться. Показано початковий запуск о 12:00, новий о 23:00 і «Економія:
+  4.00 UAH (50.0%)»;
 - `greedy` і `exact` викликають різні функції;
-- неможливий розклад, межа перебору, нечисловий ліміт і відсутній файл дають свої стани
-  без таблиці;
-- CLI: успіх 0, помилка сценарію 1, невідомий метод 2.
+- **неможливі розклади:** `impossible.json` (1.0 + 4.5 kW > 4.0 kW) і ліміт 2.1 kW для
+  `known_savings` дають «Неможливий розклад» з повідомленням A і без таблиці. Окремо
+  перевірено межу перебору, нечисловий ліміт, відсутній файл і порожній шлях;
+- **CLI:** успіх 0, відсутній сценарій 1, невідомий метод 2.
 
-## Обмеження й наступні кроки
+## Обмеження
 
-- **Приймання з реальним малим fixture можливе лише після W6-B і W6-C**: тоді треба
-  додати тест на справжньому файлі сценарію без підстановок.
-- Вікна запуску поки показуються лише через сценарій. Редагування вікон у формі можна
-  додати, коли W6-A зафіксує поля `AllowedWindow`.
-- Числова економія зараз береться з `SavingsResult`. Коли W6-D додасть
-  `compare_schedule_summary`, таблицю before/after варто показувати з неї.
-- Вигляд вікна не перевірено. У моєму середовищі немає Tkinter, тому тестується
-  контролер. Перевірте вручну на Windows: `python -m energyhome gui`.
+- Повне приймання з реальним оптимізатором можливе лише після W6-C. Тоді в тестах
+  треба прибрати `optimizers=` і перевірити справжній результат на `known_savings.json`.
+- Вікна у формі лише показуються в результаті, а редагуються в JSON-сценарії.
+- Вигляд вікна не перевірено, бо в моєму середовищі немає Tkinter. Перевірте вручну на
+  Windows: `python -m energyhome gui`.
+- Рядок W6 в `docs/handovers/README.md` не додано, щоб не конфліктувати з PR W6-D, який
+  уже змінює цей файл.
 
 ## До приймання
 
-Злити W5-E (`anna/w5`), інтегрувати W6-B і W6-C, додати тест на реальному fixture, додати
-рядок W6 в `docs/handovers/README.md`, посилання на PR, review і усну передачу.
-Наявність PR ще не означає, що ці кроки пройдено.
+Злити W6-A і W6-B, дочекатися W6-C і перевірити `optimize` на `known_savings.json` без
+заміни. Додати посилання на PR, провести review й усну передачу. Наявність PR ще не
+означає, що ці кроки пройдено.
