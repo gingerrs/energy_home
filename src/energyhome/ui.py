@@ -5,7 +5,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Thread
 
-from .cli import load_report, load_tariffs
+from .cli import OPTIMIZERS, load_report, load_tariffs, optimization_status, optimize_scenario
 from .domain import EnergyError
 
 
@@ -19,6 +19,21 @@ def _run_report(results: SimpleQueue[tuple[str, str]], csv_path: str, tariff_id:
     except Exception as error:
         getLogger(__name__).debug('Report generation failed', exc_info=True)
         result = ('Помилка', str(error) if csv_path else 'Виберіть файл вимірювань (CSV).')
+    results.put(result)
+
+
+def _run_optimization(results: SimpleQueue[tuple[str, str]], scenario: str, method: str,
+                      limit: str, **injected: object) -> None:
+    """Send one optimization result or a named failure state to the window."""
+    try:
+        if not scenario:
+            raise EnergyError('Виберіть файл сценарію (JSON).')
+        limit_kw = float(limit) if limit.strip() else None
+        result = ('Оптимізацію завершено', optimize_scenario(Path(scenario), method, limit_kw,
+                                                             **injected))
+    except Exception as error:
+        getLogger(__name__).debug('Optimization failed', exc_info=True)
+        result = (optimization_status(error), str(error))
     results.put(result)
 
 
@@ -95,6 +110,25 @@ def launch_app() -> None:
 
     submit = ttk.Button(root, text='Показати звіт', command=start_report)
     submit.grid(row=4, column=2, columnspan=2, pady=4)
+    scenario, limit = StringVar(root), StringVar(root)
+    for row, (label, field) in enumerate((('Сценарій (JSON)', scenario),
+                                          ('Ліміт будинку, kW', limit)), start=6):
+        ttk.Label(root, text=label).grid(row=row, column=0, sticky='w', padx=8)
+        ttk.Entry(root, textvariable=field).grid(row=row, column=1, sticky='ew', pady=3)
+    ttk.Button(root, text='Огляд…', command=lambda: browse(scenario, '.json')).grid(row=6, column=2)
+    method = ttk.Combobox(root, state='readonly', values=tuple(OPTIMIZERS), width=8)
+    method.grid(row=7, column=2)
+    method.set('greedy')
+
+    def start_optimization() -> None:
+        set_busy(True)
+        show('Оптимізація…', '')
+        Thread(target=_run_optimization, daemon=True,
+               args=(results, scenario.get(), method.get(), limit.get())).start()
+        root.after(50, show_result)
+
+    ttk.Button(root, text='Оптимізувати', command=start_optimization).grid(
+        row=7, column=3, padx=8, pady=4)
     controls = [widget for widget in root.winfo_children()
                 if isinstance(widget, (ttk.Entry, ttk.Combobox, ttk.Button))]
     config.trace_add('write', refresh_tariffs)

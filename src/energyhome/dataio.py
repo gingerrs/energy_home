@@ -14,6 +14,7 @@ from math import isfinite
 from pathlib import Path
 from random import Random
 from tempfile import NamedTemporaryFile
+from time import sleep
 from typing import TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -500,6 +501,18 @@ def load_domain_json(path: Path | str) -> dict[str, object]:
     return data
 
 
+def _replace_file(source: Path, target: Path) -> None:
+    """Retry transient Windows sharing errors while the completed file is still staged."""
+    for attempt in range(4):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if attempt == 3 or getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            sleep(0.01 * (attempt + 1))
+
+
 def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
     """Атомарно записує JSON-словник через тимчасовий файл без втрати попередніх даних."""
     if not isinstance(payload, dict):
@@ -515,7 +528,7 @@ def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
         ) as temporary:
             tmp_path = Path(temporary.name)
             temporary.write(content)
-        os.replace(tmp_path, target)
+        _replace_file(tmp_path, target)
     except (TypeError, ValueError, OSError) as err:
         raise DataImporterError(f"Помилка атомарного запису {target}: {err}") from err
     finally:

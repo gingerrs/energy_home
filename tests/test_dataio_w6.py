@@ -152,8 +152,9 @@ class TestDataIOW6(unittest.TestCase):
         staged = []
 
         def simultaneous_replace(source: Path, target: Path) -> None:
-            staged.append(source)
-            barrier.wait(timeout=5)
+            if source not in staged:
+                staged.append(source)
+                barrier.wait(timeout=5)
             replace_file(source, target)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -165,4 +166,25 @@ class TestDataIOW6(unittest.TestCase):
                                                    payloads)), [target, target])
             self.assertEqual(len(set(staged)), 2)
             self.assertIn(load_domain_json(target), payloads)
+            self.assertEqual(list(Path(tmpdir).glob("*.tmp")), [])
+
+    def test_retry_preserves_staged_json_on_windows_sharing_errors(self) -> None:
+        replace_file = dataio.os.replace
+        error = PermissionError("Destination temporarily locked")
+        error.winerror = 5
+        attempts = []
+
+        def temporarily_locked(source: Path, target: Path) -> None:
+            attempts.append(source)
+            if len(attempts) == 1:
+                raise error
+            replace_file(source, target)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "results.json"
+            with patch.object(dataio.os, "replace", temporarily_locked):
+                _atomic_write_json(target, {"revision": 1})
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0], attempts[1])
+            self.assertEqual(load_domain_json(target), {"revision": 1})
             self.assertEqual(list(Path(tmpdir).glob("*.tmp")), [])
