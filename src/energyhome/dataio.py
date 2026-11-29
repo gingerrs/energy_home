@@ -13,6 +13,7 @@ from itertools import islice
 from math import isfinite
 from pathlib import Path
 from random import Random
+from tempfile import NamedTemporaryFile
 from typing import TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -492,25 +493,34 @@ def load_domain_json(path: Path | str) -> dict[str, object]:
         raise DataImporterError(f"JSON-файл не знайдено: {target}")
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as err:
+    except (OSError, UnicodeError, json.JSONDecodeError) as err:
         raise DataImporterError(f"Некоректний JSON у {target}: {err}") from err
     if not isinstance(data, dict):
         raise DataImporterError("Кореневий елемент JSON має бути об'єктом (dict)")
     return data
+
 
 def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
     """Атомарно записує JSON-словник через тимчасовий файл без втрати попередніх даних."""
     if not isinstance(payload, dict):
         raise DataImporterError("Очікується словник доменних даних")
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path = None
     try:
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        content = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.",
+            suffix=".tmp", delete=False,
+        ) as temporary:
+            tmp_path = Path(temporary.name)
+            temporary.write(content)
         os.replace(tmp_path, target)
     except (TypeError, ValueError, OSError) as err:
-        tmp_path.unlink(missing_ok=True)
         raise DataImporterError(f"Помилка атомарного запису {target}: {err}") from err
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return target
 
 
@@ -518,7 +528,8 @@ def load_scenario(path: Path | str) -> OptimizationRequest:
     """Читає JSON-сценарій і дозволені вікна запуску за schema_version=1."""
     data = load_domain_json(path)
     req = {"schema_version", "house", "tariff_id", "tariffs", "period", "step_minutes"}
-    if (data.get("schema_version") != 1 or not req.issubset(data.keys())
+    version = data.get("schema_version")
+    if (type(version) is not int or version != 1 or not req.issubset(data.keys())
             or not set(data.keys()).issubset(req | {"windows", "description"})):
         raise DataImporterError("Некоректна версія схеми або набір полів сценарію")
     raw_windows = data.get("windows", {})
@@ -555,7 +566,7 @@ def save_schedule(
 def save_results(
     path: Path | str, result: OptimizationResult, *, timezone_name: str = "UTC",
 ) -> Path:
-    """Атомарно зберігає оптимізований розклад і економію у JSON."""
+    """Атомарно зберігає початковий і оптимізований розклади та економію у JSON."""
     s = result.savings
     return _atomic_write_json(path, {
         "schema_version": 1,
@@ -563,10 +574,19 @@ def save_results(
         "timezone": timezone_name,
         "units": {"power": "kW", "energy": "kWh", "currency": "UAH", "duration": "minutes"},
         "schedule": result.schedule.to_dict(),
+        "baseline_schedule": (result.baseline_schedule.to_dict()
+                              if result.baseline_schedule is not None else None),
         "savings": {
             "baseline_cost_uah": s.baseline_cost_uah,
             "optimized_cost_uah": s.optimized_cost_uah,
             "savings_uah": s.savings_uah,
             "savings_percent": s.savings_percent,
+            "baseline_energy_kwh": s.baseline_energy_kwh,
+            "optimized_energy_kwh": s.optimized_energy_kwh,
+            "moved_runs": [
+                {"device_id": before.device_id, "duration": before.duration,
+                 "before": before.start.isoformat(), "after": after.start.isoformat()}
+                for before, after in s.moved_runs
+            ],
         },
     })
