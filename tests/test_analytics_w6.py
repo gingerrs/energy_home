@@ -129,6 +129,18 @@ class TestLocalPivots(unittest.TestCase):
         self.assertFalse(group_day_hour(zeros).isna().any().any())
         self.assertTrue((pivot_day_hour(zeros) == 0).all().all())
 
+    def test_havana_midnight_transitions_keep_energy_in_the_actual_local_hour(self):
+        zone = 'America/Havana'
+        cases = [(datetime(2026, 11, 1, 4, 15, tzinfo=UTC), 90, 0, 3.0),
+                 (datetime(2026, 3, 8, 5, 15, tzinfo=UTC), 15, 1, 0.5)]
+        for start, step, hour, energy in cases:
+            with self.subTest(start=start):
+                frame = profile_to_dataframe([(start, 2)], step_minutes=step)
+                by_hour = group_day_hour(frame, zone)
+                self.assertEqual(list(by_hour.index.get_level_values('hour')), [hour])
+                self.assertAlmostEqual(by_hour.energy_kwh.sum(), energy)
+                self.assertAlmostEqual(pivot_device_day({'meter': frame}, zone).sum().sum(), energy)
+
     def test_rejects_invalid_schema_metadata_numbers_and_inconsistent_energy(self):
         frame = profile_to_dataframe(make_profile([1, 2]))
         cases = [frame.drop(columns='energy_kwh'), frame.tz_localize(None)]

@@ -363,7 +363,12 @@ def dataframe_summary(frame: DataFrame, freq: str = 'D',
 
     local = frame.tz_convert(timezone_name).sort_index()
     step = frame.attrs.get('step_minutes')
-    if local.empty or step is None:
+    if not len(local.index):
+        return pd.DataFrame(index=local.index, data={
+            'energy_kwh': pd.Series(dtype=float), 'mean_power_kw': pd.Series(dtype=float),
+            'peak_kw': pd.Series(dtype=float), 'intervals': pd.Series(dtype='int64'),
+        })
+    if step is None:
         return local.resample(freq).agg(
             energy_kwh=('energy_kwh', 'sum'), mean_power_kw=('power_kw', 'mean'),
             peak_kw=('power_kw', 'max'), intervals=('power_kw', 'count'))
@@ -446,22 +451,22 @@ def _pivot_step(frame: DataFrame) -> int:
 def group_day_hour(frame: DataFrame, timezone_name: str = 'Europe/Kyiv') -> DataFrame:
     """Group local date/hour into observed kWh, coverage hours and weighted mean kW.
 
-    The bin quantum divides UTC offsets and one civil hour, preserving half-hour
-    DST changes. Day-long intervals use minute bins to cover interior transitions.
+    Bin edges advance in UTC so missing or repeated local midnights are unambiguous.
     """
     import numpy as np
     import pandas as pd
 
-    ZoneInfo(timezone_name)
+    zone = ZoneInfo(timezone_name)
     step = _pivot_step(frame)
-    local = frame.index.union(frame.index + pd.Timedelta(minutes=step)).tz_convert(timezone_name)
+    local = frame.index.union(frame.index + pd.Timedelta(minutes=step)).tz_convert(zone)
     offsets = local.tz_localize(None).as_unit('ns').asi8 - local.as_unit('ns').asi8
-    freq = f'{np.gcd.reduce(offsets, initial=3_600_000_000_000)}ns' if step < 1440 else 'min'
-    hourly = dataframe_summary(frame, freq, timezone_name)
-    coverage = dataframe_summary(frame.assign(power_kw=1.0, energy_kwh=step / 60),
-                                 freq, timezone_name)
+    unit = 3_600_000_000_000 if step < 1440 else 60_000_000_000
+    freq = f'{np.gcd.reduce(offsets, initial=unit)}ns'
+    hourly = dataframe_summary(frame, freq, 'UTC')
+    coverage = dataframe_summary(frame.assign(power_kw=1.0, energy_kwh=step / 60), freq, 'UTC')
     hourly['observed_hours'] = coverage['energy_kwh']
-    grouped = hourly.assign(date=hourly.index.date, hour=hourly.index.hour).groupby(
+    stamps = hourly.index.tz_convert(zone)
+    grouped = hourly.assign(date=stamps.date, hour=stamps.hour).groupby(
         ['date', 'hour'], sort=True)[['energy_kwh', 'observed_hours']].sum()
     grouped['mean_power_kw'] = (grouped.energy_kwh / grouped.observed_hours).fillna(0.0)
     grouped.attrs = {'timezone': timezone_name, 'missing_policy': 'zero observed contribution'}
@@ -487,9 +492,8 @@ def pivot_device_day(frames: Mapping[str, DataFrame],
     for device_id, frame in frames.items():
         if not isinstance(device_id, str) or not device_id.strip():
             raise ValueError('Device IDs must be nonempty strings')
-        _pivot_step(frame)
-        totals = dataframe_summary(frame, 'D', timezone_name)
-        daily[device_id] = pd.Series(totals.energy_kwh.to_numpy(), index=totals.index.date)
+        sum_by_hour = group_day_hour(frame, timezone_name).energy_kwh
+        daily[device_id] = sum_by_hour.groupby(level='date').sum()
     table = pd.DataFrame(daily).T
     if len(table.columns):
         days = pd.date_range(min(table.columns), max(table.columns), freq='D').date
