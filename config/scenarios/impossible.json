@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "description": "Combined load exceeds the meter limit at every allowed start",
+  "tariff_id": "single",
+  "step_minutes": 60,
+  "period": ["2026-10-05T00:00:00+00:00", "2026-10-05T04:00:00+00:00"],
+  "house": {
+    "schema_version": 1,
+    "type": "house",
+    "house_id": "house_infeasible",
+    "meter": {
+      "schema_version": 1,
+      "type": "energy_meter",
+      "meter_id": "meter_03",
+      "max_power_kw": 4.0
+    },
+    "devices": [
+      {
+        "schema_version": 1,
+        "type": "fixed",
+        "device_id": "base_load",
+        "power_kw": 1.0
+      },
+      {
+        "schema_version": 1,
+        "type": "cyclic",
+        "device_id": "heavy_boiler",
+        "power_kw": 4.5,
+        "cycle_minutes": 120,
+        "start_minute": 0
+      }
+    ]
+  },
+  "windows": {
+    "heavy_boiler": {
+      "earliest_minute": 0,
+      "latest_minute": 60
+    }
+  },
+  "tariffs": {
+    "schema_version": 1,
+    "synthetic": true,
+    "currency": "UAH",
+    "energy_unit": "kWh",
+    "tariffs": {
+      "single": {
+        "type": "single",
+        "name": "Flat Tariff UTC",
+        "timezone_name": "UTC",
+        "rate": 3.0
+      }
+    }
+  }
+}

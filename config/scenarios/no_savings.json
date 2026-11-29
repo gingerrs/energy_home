@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "description": "No savings: single-zone flat tariff yields 0.00 UAH savings regardless of shift",
+  "tariff_id": "single",
+  "step_minutes": 60,
+  "period": ["2026-10-05T00:00:00+00:00", "2026-10-05T06:00:00+00:00"],
+  "house": {
+    "schema_version": 1,
+    "type": "house",
+    "house_id": "house_no_savings",
+    "meter": {
+      "schema_version": 1,
+      "type": "energy_meter",
+      "meter_id": "meter_02",
+      "max_power_kw": 5.0
+    },
+    "devices": [
+      {
+        "schema_version": 1,
+        "type": "cyclic",
+        "device_id": "dryer",
+        "power_kw": 1.5,
+        "cycle_minutes": 60,
+        "start_minute": 0
+      }
+    ]
+  },
+  "windows": {
+    "dryer": {
+      "earliest_minute": 0,
+      "latest_minute": 360
+    }
+  },
+  "tariffs": {
+    "schema_version": 1,
+    "synthetic": true,
+    "currency": "UAH",
+    "energy_unit": "kWh",
+    "tariffs": {
+      "single": {
+        "type": "single",
+        "name": "Flat Tariff UTC",
+        "timezone_name": "UTC",
+        "rate": 3.0
+      }
+    }
+  }
+}

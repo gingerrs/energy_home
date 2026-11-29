@@ -1,14 +1,25 @@
 import csv
+import gzip
+import io
+import json
+import os
+import zipfile
+import zlib
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
+from math import isfinite
 from pathlib import Path
 from random import Random
+from typing import TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
-    CyclicDevice, EnergyError, FixedDevice, LoadProfile, MeterDataError, MeterReading,
+    AllowedWindow, CyclicDevice, EnergyError, FixedDevice, House, LoadProfile, MeterDataError,
+    MeterReading, OptimizationRequest, OptimizationResult, Schedule, ValidationError,
+    tariffs_from_dict,
 )
 
 
@@ -177,63 +188,69 @@ def iter_meter_csv(
     source_config: SourceConfig | None = None,
     mode: str = 'strict',
     report: QualityReport | None = None,
-    *, allow_gaps: bool = False,
+    *, allow_gaps: bool = False, zip_member: str | None = None,
 ) -> Iterator[MeterReading]:
-    """Читає CSV потоково та передає записи спільній перевірці strict/reject."""
+    """Читає CSV або вибраний ZIP-файл і перевіряє записи strict/reject."""
     cfg = source_config or SourceConfig()
     cfg.validate()
     if mode == 'reject' and report is None:
         raise DataImporterError('Reject mode requires a QualityReport')
     report = report if report is not None else QualityReport()
-    rows = _iter_meter_rows(path, cfg, report)
+    rows = _iter_meter_rows(path, cfg, report, zip_member=zip_member)
     yield from clean_readings(rows, cfg.step_minutes, mode, report, allow_gaps=allow_gaps)
 
 
 def _iter_meter_rows(
-    path: Path | str, cfg: SourceConfig, report: QualityReport,
+    path: Path | str,
+    cfg: SourceConfig,
+    report: QualityReport,
+    *,
+    zip_member: str | None = None,
 ) -> Iterator[MeterReading | RejectRecord]:
     """Читає сирі рядки, зберігаючи фізичні номери та помилки перетворення."""
     file_path = Path(path)
     if not file_path.is_file():
         raise DataImporterError(f"Файл не знайдено за шляхом: {file_path}")
     if cfg.power_unit not in _UNIT_TO_KW:
-        raise DataImporterError(
-            f"Невідома одиниця потужності: {cfg.power_unit}")
+        raise DataImporterError(f"Невідома одиниця потужності: {cfg.power_unit}")
     columns = (*cfg.timestamp_columns, cfg.power_column)
 
-    with file_path.open("r", encoding="utf-8", newline="") as f:
+    with _open_text_stream(file_path, zip_member=zip_member) as f:
         reader = csv.DictReader(f, delimiter=cfg.delimiter, strict=True)
         try:
             if reader.fieldnames is None:
                 raise DataImporterError("Рядок 1: порожній заголовок CSV")
             if len(set(reader.fieldnames)) != len(reader.fieldnames):
-                raise DataImporterError('Рядок 1: повторювані назви колонок')
+                raise DataImporterError("Рядок 1: повторювані назви колонок")
             if any(name not in reader.fieldnames for name in columns):
-                names = '/'.join(columns)
+                names = "/".join(columns)
                 raise DataImporterError(f"Рядок 1: відсутні колонки {names}")
             for row in reader:
                 report.line = reader.line_num - 1
                 try:
                     if None in row or any(row.get(c) is None for c in columns):
-                        raise ValueError('Missing field or extra CSV value')
+                        raise ValueError("Missing field or extra CSV value")
                     values = [row[c].strip() for c in columns]
                     if any(v in cfg.missing_values for v in values):
-                        raise ValueError('Missing value')
-                    ts = parse_timestamp(' '.join(values[:-1]),
-                                         cfg.timestamp_format, cfg.timezone)
+                        raise ValueError("Missing value")
+                    ts = parse_timestamp(
+                        " ".join(values[:-1]),
+                        cfg.timestamp_format,
+                        cfg.timezone,
+                    )
                     power = float(values[-1]) * _UNIT_TO_KW[cfg.power_unit]
                     reading = MeterReading(ts, power)
                 except (ValueError, TypeError) as error:
                     reading = RejectRecord(reader.line_num, str(error), dict(row))
                 yield reading
         except csv.Error as error:
-            message = f'Рядок {reader.reader.line_num}: Invalid CSV: {error}'
+            message = f"Рядок {reader.reader.line_num}: Invalid CSV: {error}"
             raise DataImporterError(message) from error
 
 
 def read_chunks(
     path: Path | str, source_config: SourceConfig | None = None,
-    chunk_size: int = 1000, year: int | None = None,
+    chunk_size: int = 1000, year: int | None = None, *, zip_member: str | None = None,
 ) -> Iterator[list[tuple[int, MeterReading | RejectRecord]]]:
     """Ліниво читає CSV блоками до `chunk_size` пар (рядок, сирий запис).
 
@@ -241,6 +258,7 @@ def read_chunks(
     повертається. Помилки структури файлу виникають при читанні їхнього блоку.
     Опційний year відбирає календарний рік джерела до поділу на чанки;
     роки джерела мають іти послідовно. Фізичні номери рядків зберігаються.
+    Для ZIP з кількома файлами треба вказати `zip_member`.
     """
     if type(chunk_size) is not int or chunk_size <= 0:
         raise DataImporterError('Chunk size must be a positive integer')
@@ -249,7 +267,7 @@ def read_chunks(
     position = QualityReport()
     cfg = source_config or SourceConfig()
     cfg.validate()
-    rows = _iter_meter_rows(path, cfg, position)
+    rows = _iter_meter_rows(path, cfg, position, zip_member=zip_member)
     numbered = ((position.line + 1, row) for row in rows)
     if year is not None:
         numbered = _year_rows(numbered, cfg, year)
@@ -283,7 +301,7 @@ def _year_rows(rows: Iterable[tuple[int, MeterReading | RejectRecord]], cfg: Sou
 def iter_clean_readings(
     path: Path | str, report: QualityReport,
     source_config: SourceConfig | None = None, chunk_size: int = 1000,
-    mode: str = 'reject',
+    mode: str = 'reject', *, zip_member: str | None = None,
 ) -> Iterator[MeterReading]:
     """Потік очищених UTC-вимірювань (kW на початку інтервалу) з чанків.
 
@@ -291,7 +309,7 @@ def iter_clean_readings(
     результат і журнал не залежать від `chunk_size`.
     """
     cfg = source_config or SourceConfig()
-    for chunk in read_chunks(path, cfg, chunk_size):
+    for chunk in read_chunks(path, cfg, chunk_size, zip_member=zip_member):
         yield from clean_readings(_numbered(chunk, report),
                                   cfg.step_minutes, mode, report)
 
@@ -345,3 +363,210 @@ def generate_demo_consumption(
                    for minute, event in ((device.start_minute, 'on'),
                                          (device.start_minute + device.cycle_minutes, 'off')))
     return LoadProfile(base.timestamps, powers, 15), labels
+
+@dataclass(frozen=True)
+class ResampledBucket:
+    """Агрегований інтервал зі збереженням енергії та ознакою повноти покриття."""
+
+    start_utc: datetime
+    power_kw: float
+    energy_kwh: float
+    samples: int
+    expected_samples: int
+    complete: bool
+
+
+@contextmanager
+def _open_text_stream(file_path: Path, zip_member: str | None = None) -> Iterator[TextIO]:
+    """Відкриває CSV, .gz або один файл із .zip як текстовий потік."""
+    suffix = file_path.suffix.lower()
+    if zip_member is not None and suffix != ".zip":
+        raise DataImporterError("zip_member можна вказати лише для ZIP-архіву")
+    try:
+        if suffix == ".zip":
+            with zipfile.ZipFile(file_path) as archive:
+                members = [member for member in archive.infolist() if not member.is_dir()
+                           and (zip_member is None or member.filename == zip_member)]
+                if len(members) != 1:
+                    raise DataImporterError(f"ZIP: очікувався один файл, знайдено {len(members)}")
+                try:
+                    raw = archive.open(members[0])
+                except RuntimeError as error:
+                    raise DataImporterError(f"Не вдалося відкрити файл у ZIP: {error}") from error
+                with raw, io.TextIOWrapper(raw, encoding="utf-8", newline="") as stream:
+                    yield stream
+        else:
+            opener = gzip.open if suffix == ".gz" else open
+            with opener(file_path, mode="rt", encoding="utf-8", newline="") as stream:
+                yield stream
+    except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error) as error:
+        raise DataImporterError(f"Некоректний архів {file_path}: {error}") from error
+
+
+def resample_readings(
+    readings: Iterable[MeterReading],
+    step_in_minutes: int = 15,
+    step_out_minutes: int = 60,
+    *,
+    flush: bool = True,
+    carry_state: dict[str, object] | None = None,
+) -> Iterator[ResampledBucket]:
+    """Розподіляє енергію інтервалу між усіма UTC-вікнами, які він покриває."""
+    if type(step_out_minutes) is not int or step_out_minutes not in (15, 60):
+        raise DataImporterError("step_out_minutes має бути 15 або 60")
+    if type(step_in_minutes) is not int or step_in_minutes <= 0:
+        raise DataImporterError("step_in_minutes має бути додатним цілим числом")
+    if step_out_minutes % step_in_minutes != 0:
+        raise DataImporterError("step_out_minutes має ділитися на step_in_minutes націло")
+
+    expected = step_out_minutes // step_in_minutes
+    input_step = timedelta(minutes=step_in_minutes)
+    window = timedelta(minutes=step_out_minutes)
+
+    state = carry_state if carry_state is not None else {}
+    cur_start: datetime | None = state.get("bucket_start")
+    energy_sum: float = float(state.get("energy_kwh", 0.0))
+    samples: int = int(state.get("samples", 0))
+    coverage = state.get("coverage", timedelta(0))
+    previous_end = state.get("previous_end")
+
+    def emit(bucket_start: datetime) -> ResampledBucket:
+        return ResampledBucket(
+            start_utc=bucket_start,
+            power_kw=energy_sum * 60 / step_out_minutes,
+            energy_kwh=energy_sum,
+            samples=samples,
+            expected_samples=expected,
+            complete=coverage == window,
+        )
+
+    for reading in readings:
+        stamp, power = reading.timestamp, reading.power_kw
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            raise DataImporterError("Мітка вимірювання має містити часовий пояс")
+        if (isinstance(power, bool) or not isinstance(power, (int, float))
+                or not isfinite(power) or power < 0):
+            raise DataImporterError("Потужність має бути скінченним невід'ємним числом")
+        start = stamp.astimezone(UTC)
+        if previous_end is not None and start < previous_end:
+            raise DataImporterError("Інтервали вимірювань перекриваються або йдуть не за порядком")
+        previous_end = start + input_step
+        midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        bucket_start = midnight + (start - midnight) // window * window
+        while start < previous_end:
+            if bucket_start != cur_start:
+                if cur_start is not None:
+                    yield emit(cur_start)
+                cur_start = bucket_start
+                energy_sum, samples, coverage = 0.0, 0, timedelta(0)
+            bucket_start += window
+            end = min(previous_end, bucket_start)
+            duration = end - start
+            energy_sum += power * (duration.total_seconds() / 3600)
+            samples += 1
+            coverage += duration
+            start = end
+
+    if cur_start is not None:
+        if flush:
+            state.clear()
+            yield emit(cur_start)
+        else:
+            state.update(bucket_start=cur_start, energy_kwh=energy_sum, samples=samples,
+                         coverage=coverage, previous_end=previous_end)
+
+
+def save_domain_json(path: Path | str, payload: dict[str, object]) -> Path:
+    """Зберігає доменний словник (схема А) у JSON без повторної доменної валідації."""
+    if not isinstance(payload, dict):
+        raise DataImporterError("Очікується словник доменних даних")
+    target = Path(path)
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return target
+
+
+def load_domain_json(path: Path | str) -> dict[str, object]:
+    """Завантажує доменний словник (схема А) з JSON без повторної доменної валідації."""
+    target = Path(path)
+    if not target.is_file():
+        raise DataImporterError(f"JSON-файл не знайдено: {target}")
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as err:
+        raise DataImporterError(f"Некоректний JSON у {target}: {err}") from err
+    if not isinstance(data, dict):
+        raise DataImporterError("Кореневий елемент JSON має бути об'єктом (dict)")
+    return data
+
+def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
+    """Атомарно записує JSON-словник через тимчасовий файл без втрати попередніх даних."""
+    if not isinstance(payload, dict):
+        raise DataImporterError("Очікується словник доменних даних")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+    except (TypeError, ValueError, OSError) as err:
+        tmp_path.unlink(missing_ok=True)
+        raise DataImporterError(f"Помилка атомарного запису {target}: {err}") from err
+    return target
+
+
+def load_scenario(path: Path | str) -> OptimizationRequest:
+    """Читає JSON-сценарій і дозволені вікна запуску за schema_version=1."""
+    data = load_domain_json(path)
+    req = {"schema_version", "house", "tariff_id", "tariffs", "period", "step_minutes"}
+    if (data.get("schema_version") != 1 or not req.issubset(data.keys())
+            or not set(data.keys()).issubset(req | {"windows", "description"})):
+        raise DataImporterError("Некоректна версія схеми або набір полів сценарію")
+    raw_windows = data.get("windows", {})
+    if not isinstance(raw_windows, dict):
+        raise DataImporterError("Поле windows має бути об'єктом (dict)")
+    try:
+        house = House.from_dict(data["house"])
+        tariffs = tariffs_from_dict(data["tariffs"])
+        tariff = tariffs[data["tariff_id"]]
+        period = data["period"]
+        if not isinstance(period, list) or len(period) != 2:
+            raise DataImporterError("Поле period має містити список [start, end]")
+        start, end = (datetime.fromisoformat(x) for x in period)
+        step = data["step_minutes"]
+        if (start.utcoffset() is None or end.utcoffset() is None or end <= start
+                or type(step) is not int or step <= 0):
+            raise DataImporterError("Некоректний період або step_minutes у сценарії")
+        windows = {device_id: AllowedWindow(**bounds) for device_id, bounds in raw_windows.items()}
+        return OptimizationRequest(house, tariff, (start, end), step, windows=windows)
+    except (ValidationError, KeyError, ValueError, TypeError) as err:
+        raise DataImporterError(f"Помилка валідації сценарію: {err}") from err
+
+
+def save_schedule(
+    path: Path | str, schedule: Schedule, *, timezone_name: str = "UTC",
+    device_ids: Iterable[str] | None = None,
+) -> Path:
+    """Атомарно зберігає розклад у JSON із зазначенням одиниць і часової зони."""
+    payload = schedule.to_dict(device_ids=device_ids)
+    payload["units"] = {"duration": "minutes", "timezone": timezone_name}
+    return _atomic_write_json(path, payload)
+
+
+def save_results(
+    path: Path | str, result: OptimizationResult, *, timezone_name: str = "UTC",
+) -> Path:
+    """Атомарно зберігає оптимізований розклад і економію у JSON."""
+    s = result.savings
+    return _atomic_write_json(path, {
+        "schema_version": 1,
+        "type": "optimization_result",
+        "timezone": timezone_name,
+        "units": {"power": "kW", "energy": "kWh", "currency": "UAH", "duration": "minutes"},
+        "schedule": result.schedule.to_dict(),
+        "savings": {
+            "baseline_cost_uah": s.baseline_cost_uah,
+            "optimized_cost_uah": s.optimized_cost_uah,
+            "savings_uah": s.savings_uah,
+            "savings_percent": s.savings_percent,
+        },
+    })

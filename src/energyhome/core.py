@@ -1,11 +1,18 @@
+from __future__ import annotations
+
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
 from math import floor, isfinite
+from typing import TYPE_CHECKING
 
 from energyhome.domain import LoadProfile, Tariff
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,56 @@ def calculate_cost(profile: LoadProfile | None, tariff: Tariff) -> CostBreakdown
             cost = value * Fraction(str(tariff.rate_at(timestamp)))
             costs[zone] = costs.get(zone, Fraction(0)) + cost
     return _breakdown(energy, costs, deepcopy(vars(tariff)) | {'__type__': type(tariff)})
+
+
+def _numpy_energy(profile: LoadProfile | None) -> NDArray[np.object_]:
+    """Build exact interval kWh; object arithmetic preserves decimal input semantics."""
+    import numpy as np
+
+    if profile is None or not len(profile):
+        return np.empty(0, dtype=object)
+    powers = np.fromiter((Fraction(str(p)) for p in profile.power_kw), dtype=object)
+    return powers * Fraction(profile.resolution_minutes, 60)
+
+
+def _numpy_rates(profile: LoadProfile | None, tariff: Tariff) -> NDArray[np.object_]:
+    """Keep the tariff API authoritative, including local-time boundaries and errors."""
+    import numpy as np
+
+    if profile is None:
+        return np.empty(0, dtype=object)
+    return np.fromiter((Fraction(str(tariff.rate_at(t))) for t, _ in profile), dtype=object)
+
+
+def calculate_cost_numpy(profile: LoadProfile | None, tariff: Tariff) -> CostBreakdown:
+    """Reduce masked NumPy interval arrays, retaining exact totals for Python reducers."""
+    import numpy as np
+
+    energy, costs = {}, {}
+    values = _numpy_energy(profile)
+    if values.size:
+        zones = np.fromiter((tariff.zone_at(t) for t, _ in profile), dtype=object)
+        charges = values * _numpy_rates(profile, tariff)
+        for zone in dict.fromkeys(zones):
+            mask = zones == zone
+            energy[zone], costs[zone] = values[mask].sum(), charges[mask].sum()
+    return _breakdown(energy, costs, deepcopy(vars(tariff)) | {'__type__': type(tariff)})
+
+
+def cumulative_energy(profile: LoadProfile | None) -> NDArray[np.float64]:
+    """Return inclusive prefix kWh (4 decimals); round each exact sum, never increments."""
+    import numpy as np
+
+    return np.fromiter((round(float(v), 4) for v in np.cumsum(_numpy_energy(profile))),
+                       dtype=np.float64)
+
+
+def cumulative_cost(profile: LoadProfile | None, tariff: Tariff) -> NDArray[np.float64]:
+    """Return inclusive prefix UAH (half-up cents), with no intermediate money rounding."""
+    import numpy as np
+
+    charges = _numpy_energy(profile) * _numpy_rates(profile, tariff)
+    return np.fromiter((_money(v) for v in np.cumsum(charges)), dtype=np.float64)
 
 
 @dataclass(frozen=True)

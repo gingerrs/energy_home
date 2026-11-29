@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "EnergyHome synthetic tariff registry",
+  "title": "EnergyHome tariff registry",
   "description": "Structural validation; domain also verifies IANA timezone, zone ids, rates and complete nonoverlapping local-day coverage.",
   "type": "object",
   "required": ["schema_version", "synthetic", "currency", "energy_unit", "tariffs"],
@@ -8,7 +8,7 @@
   "properties": {
     "$schema": {"const": "./tariffs.schema.json"},
     "schema_version": {"const": 1},
-    "synthetic": {"const": true},
+    "synthetic": {"type": "boolean"},
     "currency": {"const": "UAH"},
     "energy_unit": {"const": "kWh"},
     "tariffs": {
