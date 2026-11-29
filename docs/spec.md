@@ -75,13 +75,24 @@ CyclicDevice — один фіксований цикл, ThermostaticDevice — 
 Для House передавайте `device_ids=(d.device_id for d in house.devices)`.
 Порядок ітерації: UTC start, потім device_id.
 
-`SavingsResult` містить baseline_cost_uah, optimized_cost_uah, savings_uah,
-savings_percent. `OptimizationRequest` містить house, tariff, period,
-step_minutes; `OptimizationResult` — schedule і savings. Це DTO, а не готовий
-оптимізатор. Для W6 заплановано `Schedule.validate(house, windows, period,
-step_minutes) -> None`: перевірка вікон, сітки, перекриття запусків одного
-приладу й сумарної потужності; порушення мають давати ScheduleConflictError.
-Цей майбутній метод у поточному API не оголошений і не підмінений заглушкою.
+`OptimizationRequest` містить `house`, `tariff`, `period`, `step_minutes` і
+`windows`. Запит зберігає незмінну копію вікон.
+`AllowedWindow(earliest_minute, latest_minute)` задає включні межі старту в цілих
+хвилинах від початку періоду. Прилад без вікна може початися будь-де на сітці,
+якщо його цикл повністю вкладається в період.
+
+`Schedule.validate(house, windows, period, step_minutes, *, require_all=True)`
+перевіряє вікна, UTC-сітку, тривалість циклів, межі періоду й сумарну потужність
+з урахуванням фіксованих і термостатичних приладів. Для кожного циклічного
+приладу потрібен один запуск. `require_all=False` дозволяє перевірити частковий
+кандидат із тими самими обмеженнями. Порушення правил розкладу дають
+`ScheduleConflictError`, підклас `ValidationError`.
+
+`OptimizationResult` містить `schedule` і `savings`. У `SavingsResult` є
+`baseline_cost_uah`, `optimized_cost_uah`, `savings_uah`, `savings_percent`,
+а також `baseline_energy_kwh`, `optimized_energy_kwh` та `moved_runs` —
+пари початкового й нового запусків. Відсутні значення енергії позначаються
+`None`, відсутні перенесення — порожнім кортежем.
 
 ## CLI, кеш і графіки
 

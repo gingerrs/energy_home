@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Impossible constraints: device power exceeds meter limit and cycle exceeds window",
+  "description": "Combined load exceeds the meter limit at every allowed start",
   "tariff_id": "single",
   "step_minutes": 60,
   "period": ["2026-10-05T00:00:00+00:00", "2026-10-05T04:00:00+00:00"],
