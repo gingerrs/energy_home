@@ -707,7 +707,12 @@ class Schedule:
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> 'Schedule':
         """Deserialize schedule with strict schema and ISO-8601 timestamp validation."""
-        obj = _parse_obj(data, 'schedule', {'device_ids', 'runs'})
+        obj = _parse_obj(data, 'schedule', {'device_ids', 'runs'}, {'units'})
+        if 'units' in obj:
+            units = obj['units']
+            if (not isinstance(units, Mapping) or set(units) != {'duration', 'timezone'}
+                    or units['duration'] != 'minutes' or not isinstance(units['timezone'], str)):
+                raise ValidationError('Invalid units in schedule export')
         if not isinstance(obj['device_ids'], list) or not isinstance(obj['runs'], list):
             raise ValidationError('device_ids and runs must be lists')
         runs: list[ScheduledRun] = []
@@ -757,3 +762,4 @@ class OptimizationResult:
 
     schedule: Schedule
     savings: SavingsResult
+    baseline_schedule: Schedule | None = None

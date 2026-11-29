@@ -2,6 +2,7 @@ import csv
 import gzip
 import io
 import json
+import os
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator
@@ -12,11 +13,14 @@ from itertools import islice
 from math import isfinite
 from pathlib import Path
 from random import Random
+from tempfile import NamedTemporaryFile
 from typing import TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
-    CyclicDevice, EnergyError, FixedDevice, LoadProfile, MeterDataError, MeterReading,
+    AllowedWindow, CyclicDevice, EnergyError, FixedDevice, House, LoadProfile, MeterDataError,
+    MeterReading, OptimizationRequest, OptimizationResult, Schedule, ValidationError,
+    tariffs_from_dict,
 )
 
 
@@ -489,8 +493,100 @@ def load_domain_json(path: Path | str) -> dict[str, object]:
         raise DataImporterError(f"JSON-файл не знайдено: {target}")
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as err:
+    except (OSError, UnicodeError, json.JSONDecodeError) as err:
         raise DataImporterError(f"Некоректний JSON у {target}: {err}") from err
     if not isinstance(data, dict):
         raise DataImporterError("Кореневий елемент JSON має бути об'єктом (dict)")
     return data
+
+
+def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
+    """Атомарно записує JSON-словник через тимчасовий файл без втрати попередніх даних."""
+    if not isinstance(payload, dict):
+        raise DataImporterError("Очікується словник доменних даних")
+    target = Path(path)
+    tmp_path = None
+    try:
+        content = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.",
+            suffix=".tmp", delete=False,
+        ) as temporary:
+            tmp_path = Path(temporary.name)
+            temporary.write(content)
+        os.replace(tmp_path, target)
+    except (TypeError, ValueError, OSError) as err:
+        raise DataImporterError(f"Помилка атомарного запису {target}: {err}") from err
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return target
+
+
+def load_scenario(path: Path | str) -> OptimizationRequest:
+    """Читає JSON-сценарій і дозволені вікна запуску за schema_version=1."""
+    data = load_domain_json(path)
+    req = {"schema_version", "house", "tariff_id", "tariffs", "period", "step_minutes"}
+    version = data.get("schema_version")
+    if (type(version) is not int or version != 1 or not req.issubset(data.keys())
+            or not set(data.keys()).issubset(req | {"windows", "description"})):
+        raise DataImporterError("Некоректна версія схеми або набір полів сценарію")
+    raw_windows = data.get("windows", {})
+    if not isinstance(raw_windows, dict):
+        raise DataImporterError("Поле windows має бути об'єктом (dict)")
+    try:
+        house = House.from_dict(data["house"])
+        tariffs = tariffs_from_dict(data["tariffs"])
+        tariff = tariffs[data["tariff_id"]]
+        period = data["period"]
+        if not isinstance(period, list) or len(period) != 2:
+            raise DataImporterError("Поле period має містити список [start, end]")
+        start, end = (datetime.fromisoformat(x) for x in period)
+        step = data["step_minutes"]
+        if (start.utcoffset() is None or end.utcoffset() is None or end <= start
+                or type(step) is not int or step <= 0):
+            raise DataImporterError("Некоректний період або step_minutes у сценарії")
+        windows = {device_id: AllowedWindow(**bounds) for device_id, bounds in raw_windows.items()}
+        return OptimizationRequest(house, tariff, (start, end), step, windows=windows)
+    except (ValidationError, KeyError, ValueError, TypeError) as err:
+        raise DataImporterError(f"Помилка валідації сценарію: {err}") from err
+
+
+def save_schedule(
+    path: Path | str, schedule: Schedule, *, timezone_name: str = "UTC",
+    device_ids: Iterable[str] | None = None,
+) -> Path:
+    """Атомарно зберігає розклад у JSON із зазначенням одиниць і часової зони."""
+    payload = schedule.to_dict(device_ids=device_ids)
+    payload["units"] = {"duration": "minutes", "timezone": timezone_name}
+    return _atomic_write_json(path, payload)
+
+
+def save_results(
+    path: Path | str, result: OptimizationResult, *, timezone_name: str = "UTC",
+) -> Path:
+    """Атомарно зберігає початковий і оптимізований розклади та економію у JSON."""
+    s = result.savings
+    return _atomic_write_json(path, {
+        "schema_version": 1,
+        "type": "optimization_result",
+        "timezone": timezone_name,
+        "units": {"power": "kW", "energy": "kWh", "currency": "UAH", "duration": "minutes"},
+        "schedule": result.schedule.to_dict(),
+        "baseline_schedule": (result.baseline_schedule.to_dict()
+                              if result.baseline_schedule is not None else None),
+        "savings": {
+            "baseline_cost_uah": s.baseline_cost_uah,
+            "optimized_cost_uah": s.optimized_cost_uah,
+            "savings_uah": s.savings_uah,
+            "savings_percent": s.savings_percent,
+            "baseline_energy_kwh": s.baseline_energy_kwh,
+            "optimized_energy_kwh": s.optimized_energy_kwh,
+            "moved_runs": [
+                {"device_id": before.device_id, "duration": before.duration,
+                 "before": before.start.isoformat(), "after": after.start.isoformat()}
+                for before, after in s.moved_runs
+            ],
+        },
+    })
