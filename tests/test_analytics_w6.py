@@ -131,8 +131,8 @@ class TestLocalPivots(unittest.TestCase):
 
     def test_havana_midnight_transitions_keep_energy_in_the_actual_local_hour(self):
         zone = 'America/Havana'
-        cases = [(datetime(2026, 11, 1, 4, 15, tzinfo=UTC), 90, 0, 3.0),
-                 (datetime(2026, 3, 8, 5, 15, tzinfo=UTC), 15, 1, 0.5)]
+        cases = [(datetime(2024, 11, 3, 4, 15, tzinfo=UTC), 90, 0, 3.0),
+                 (datetime(2024, 3, 10, 5, 15, tzinfo=UTC), 15, 1, 0.5)]
         for start, step, hour, energy in cases:
             with self.subTest(start=start):
                 frame = profile_to_dataframe([(start, 2)], step_minutes=step)

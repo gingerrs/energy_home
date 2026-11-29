@@ -56,11 +56,7 @@
 
 | Роль | Автор | Документ |
 |---|---|---|
-| A — обмеження розкладу | Аня | [HANDOVER-A.md](W6/HANDOVER-A.md) |
-| B — сценарії та експорт результатів | Діана | [HANDOVER-B.md](W6/HANDOVER-B.md) |
-| C — оптимізація | Аня | [HANDOVER-C.md](W6/HANDOVER-C.md) |
 | D — зведені таблиці й порівняння розкладів | Андрій | [HANDOVER-D.md](W6/HANDOVER-D.md) |
-| E — оптимізація в GUI та CLI | Маргарита | [HANDOVER-E.md](W6/HANDOVER-E.md) |
 
 ## Наступні передачі
 
