@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import Path
 from random import Random
 from tempfile import NamedTemporaryFile
@@ -20,8 +20,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
     AllowedWindow, CyclicDevice, EnergyError, FixedDevice, House, LoadProfile, MeterDataError,
-    MeterReading, OptimizationRequest, OptimizationResult, Schedule, ValidationError,
-    tariffs_from_dict,
+    MeterReading, OptimizationRequest, OptimizationResult, Schedule, ThermostaticDevice,
+    ValidationError, tariffs_from_dict,
 )
 
 
@@ -365,6 +365,97 @@ def generate_demo_consumption(
                    for minute, event in ((device.start_minute, 'on'),
                                          (device.start_minute + device.cycle_minutes, 'off')))
     return LoadProfile(base.timestamps, powers, 15), labels
+
+
+@dataclass(frozen=True)
+class ConsumptionScenario:
+    """Synthetic aggregate, component profiles and JSON-compatible provenance."""
+
+    total: LoadProfile
+    components: dict[str, LoadProfile]
+    manifest: dict[str, object]
+
+
+def generate_consumption_scenario(
+    label: str = 'normal', *, seed: int = 0, days: int = 1, step_minutes: int = 15,
+    start: datetime = datetime(2026, 1, 15, tzinfo=UTC), noise_kw: float = 0.02,
+) -> ConsumptionScenario:
+    """Repeat a day of domain device profiles on a UTC grid with bounded seeded noise."""
+    levels = {'normal': 1.0, 'peak': 2.0, 'low-load': 0.2, 'empty': 1.0}
+    if not isinstance(label, str) or label not in levels or type(seed) is not int:
+        raise DataImporterError('Expected a known scenario label and an integer seed')
+    if type(days) is not int or days < 0 or (days == 0 and label != 'empty'):
+        raise DataImporterError('Days must be positive except for the empty scenario')
+    if type(step_minutes) is not int or step_minutes < 1 or 60 % step_minutes:
+        raise DataImporterError('Step must be a positive divisor of 60 minutes')
+    if not isinstance(start, datetime) or start.utcoffset() is None:
+        raise DataImporterError('Start must be a timezone-aware datetime')
+    if label == 'empty':
+        days = 0
+    day = timedelta(days=1)
+    try:
+        if type(noise_kw) not in (int, float) or not isfinite(noise_kw) or noise_kw < 0:
+            raise DataImporterError('Noise must be finite and non-negative')
+        start = start.astimezone(UTC)
+        end = start + days * day
+    except OverflowError as error:
+        raise DataImporterError('Scenario numeric or datetime range exceeded') from error
+
+    count = (end - start) // timedelta(minutes=step_minutes)
+    timestamps = [start + timedelta(minutes=i * step_minutes) for i in range(count)]
+    level = levels[label]
+    devices = (
+        FixedDevice('base', 0.2 * level),
+        FixedDevice('router', 0.1 * level),
+        CyclicDevice('washer', 1.5 * level, 120, start_minute=19 * 60),
+        ThermostaticDevice('boiler', 2.0 * level, duty_cycle=0.25, cycle_minutes=240),
+    )
+    components = {}
+    for device in devices:
+        powers = device.profile_for((start, start + day), step_minutes).power_kw if count else []
+        components[device.device_id] = LoadProfile(timestamps, powers * days, step_minutes)
+
+    rng = Random(seed)
+    powers = [max(0.0, fsum(point) + noise_kw * rng.uniform(-1.0, 1.0))
+              for point in zip(*(profile.power_kw for profile in components.values()))]
+    manifest = {
+        'schema_version': 1, 'source': 'synthetic', 'label': label, 'seed': seed,
+        'timezone': 'UTC', 'step_minutes': step_minutes, 'power_unit': 'kW',
+        'period': [start.isoformat(), end.isoformat()],
+        'generation_params': {'days': days, 'noise_kw': noise_kw,
+                              'devices': [device.to_dict() for device in devices]},
+    }
+    return ConsumptionScenario(LoadProfile(timestamps, powers, step_minutes), components, manifest)
+
+
+def export_csv(path: Path | str, scenario: ConsumptionScenario) -> Path:
+    """Write aggregate and component kW columns on the same UTC timestamp grid."""
+    total = scenario.total
+    if any(profile.timestamps != total.timestamps
+           or profile.resolution_minutes != total.resolution_minutes
+           for profile in scenario.components.values()):
+        raise DataImporterError('Component profiles must share the aggregate timestamp grid')
+    target = Path(path)
+    temporary_path = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode='w', encoding='utf-8', newline='', dir=target.parent,
+                                prefix=f'.{target.name}.', suffix='.tmp', delete=False) as stream:
+            temporary_path = Path(stream.name)
+            writer = csv.writer(stream, lineterminator='\n')
+            columns = ['timestamp', 'power_kw', *(f'{key}_kw' for key in scenario.components)]
+            writer.writerow(columns)
+            powers = [profile.power_kw for profile in scenario.components.values()]
+            writer.writerows((stamp.isoformat(), *values) for stamp, *values in zip(
+                total.timestamps, total.power_kw, *powers, strict=True))
+        _replace_file(temporary_path, target)
+    except (OSError, ValueError) as error:
+        raise DataImporterError(f'Could not export consumption CSV {target}: {error}') from error
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return target
+
 
 @dataclass(frozen=True)
 class ResampledBucket:
