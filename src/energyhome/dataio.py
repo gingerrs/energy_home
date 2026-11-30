@@ -430,6 +430,9 @@ def generate_consumption_scenario(
 
 def export_csv(path: Path | str, scenario: ConsumptionScenario) -> Path:
     """Write aggregate and component kW columns on the same UTC timestamp grid."""
+    columns = ['timestamp', 'power_kw', *(f'{key}_kw' for key in scenario.components)]
+    if len(columns) != len(set(columns)):
+        raise DataImporterError('CSV column names must be unique')
     total = scenario.total
     if any(profile.timestamps != total.timestamps
            or profile.resolution_minutes != total.resolution_minutes
@@ -443,7 +446,6 @@ def export_csv(path: Path | str, scenario: ConsumptionScenario) -> Path:
                                 prefix=f'.{target.name}.', suffix='.tmp', delete=False) as stream:
             temporary_path = Path(stream.name)
             writer = csv.writer(stream, lineterminator='\n')
-            columns = ['timestamp', 'power_kw', *(f'{key}_kw' for key in scenario.components)]
             writer.writerow(columns)
             powers = [profile.power_kw for profile in scenario.components.values()]
             writer.writerows((stamp.isoformat(), *values) for stamp, *values in zip(

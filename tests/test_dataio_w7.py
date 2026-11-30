@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import fsum, isfinite
 from pathlib import Path
@@ -53,7 +54,8 @@ class ConsumptionScenarioTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             csv_path = export_csv(root / 'peak.csv', scenario)
-            manifest = load_domain_json(save_domain_json(root / 'peak.json', scenario.manifest))
+            manifest_path = save_domain_json(csv_path.with_suffix('.quality.json'), scenario.manifest)
+            manifest = load_domain_json(manifest_path)
             self.assertEqual(manifest, scenario.manifest)
             self.assertEqual(manifest['label'], 'peak')
             self.assertEqual(manifest['timezone'], 'UTC')
@@ -96,11 +98,20 @@ class ConsumptionScenarioTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), saved)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_export_rejects_component_name_reserved_for_total(self) -> None:
+        scenario = generate_consumption_scenario()
+        invalid = replace(scenario, components={'power': scenario.components['router']})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'normal.csv'
+            with self.assertRaisesRegex(DataImporterError, 'column names must be unique'):
+                export_csv(path, invalid)
+            self.assertFalse(path.exists())
+
     def test_shared_fixtures_replay_from_manifest(self) -> None:
         for name, count in (('normal', 96), ('peak', 96), ('low-load', 96),
                             ('empty', 0), ('historical-hourly', 192)):
             with self.subTest(name=name), TemporaryDirectory() as directory:
-                manifest = load_domain_json(FIXTURES / f'{name}.json')
+                manifest = load_domain_json(FIXTURES / f'{name}.quality.json')
                 params = manifest['generation_params']
                 data = generate_consumption_scenario(
                     manifest['label'], seed=manifest['seed'], days=params['days'],
@@ -123,7 +134,7 @@ class ConsumptionScenarioTests(unittest.TestCase):
         self.assertEqual(peaks, sorted(set(peaks)))
 
     def test_solar_and_historical_load_share_a_grid(self) -> None:
-        manifest = load_domain_json(FIXTURES / 'solar-hourly.json')
+        manifest = load_domain_json(FIXTURES / 'solar-hourly.quality.json')
         solar_cfg = SourceConfig(step_minutes=60, power_column=manifest['power_column'])
         solar = load_demo_profile(FIXTURES / 'solar-hourly.csv', solar_cfg)
         history = load_demo_profile(

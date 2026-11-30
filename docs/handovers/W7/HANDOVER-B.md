@@ -12,7 +12,8 @@
 
 ## Спільні файли для C, D та E
 
-У `data/demo/w7/` кожному CSV відповідає JSON-маніфест з тією ж назвою.
+У `data/demo/w7/` кожному CSV відповідає маніфест `*.quality.json` з тією ж основою назви.
+CLI та GUI читають із нього фактичний крок навантаження.
 `period` — `[start, end)`, мітки інтервалів і межі записані в UTC.
 Крок у хвилинах задає `step_minutes`, потужність має одиницю `kW`.
 Для енергії інтервалу помножте потужність на `step_minutes / 60`.
@@ -41,7 +42,7 @@ from energyhome.dataio import (
 folder = Path('data/generated/w7')
 scenario = generate_consumption_scenario('normal', seed=42)
 csv_path = export_csv(folder / 'normal.csv', scenario)
-manifest_path = save_domain_json(folder / 'normal.json', scenario.manifest)
+manifest_path = save_domain_json(csv_path.with_suffix('.quality.json'), scenario.manifest)
 manifest = load_domain_json(manifest_path)
 config = SourceConfig(step_minutes=manifest['step_minutes'])
 load = load_demo_profile(csv_path, config)
