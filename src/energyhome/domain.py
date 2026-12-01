@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from math import isfinite
@@ -213,10 +213,11 @@ TARIFF_SCHEMA = './tariffs.schema.json'
 
 
 def _parse_obj(data: object, expected_type: str, required: set[str],
-               optional: set[str] = frozenset()) -> Mapping[str, object]:
+               optional: set[str] = frozenset(),
+               versions: tuple[int, ...] = (SCHEMA_VERSION,)) -> Mapping[str, object]:
     """Validate versioned object envelope and exact field set."""
     if (not isinstance(data, Mapping) or type(data.get('schema_version')) is not int
-            or data['schema_version'] != SCHEMA_VERSION):
+            or data['schema_version'] not in versions):
         raise ValidationError(f'Invalid or unsupported schema_version for {expected_type}')
     if data.get('type') != expected_type:
         raise ValidationError(f'Expected type {expected_type!r}')
@@ -388,14 +389,101 @@ class ThermostaticDevice(Device):
         return (*super()._key(), self.duty_cycle, self.cycle_minutes)
 
 
+@dataclass(frozen=True)
+class BatterySpec:
+    """Home battery: energies in kWh, powers in kW, efficiencies in (0, 1].
+
+    SOC is the energy stored inside the battery, 0 <= SOC <= capacity_kwh.
+    Charging at P kW for h hours adds P*h*eta_charge to SOC; discharging
+    delivers P*h to the house and removes P*h/eta_discharge from SOC.
+    """
+
+    capacity_kwh: float
+    initial_soc_kwh: float
+    charge_kw: float
+    discharge_kw: float
+    eta_charge: float
+    eta_discharge: float
+
+    def __post_init__(self) -> None:
+        for name in ('capacity_kwh', 'charge_kw', 'discharge_kw', 'eta_charge', 'eta_discharge'):
+            object.__setattr__(self, name, _check_positive(getattr(self, name), name))
+        if self.eta_charge > 1 or self.eta_discharge > 1:
+            raise ValidationError('Battery efficiencies must be in (0, 1]')
+        soc = _check_positive(self.initial_soc_kwh, 'initial_soc_kwh', allow_zero=True)
+        if soc > self.capacity_kwh:
+            raise ValidationError('initial_soc_kwh must be within [0, capacity_kwh]')
+        object.__setattr__(self, 'initial_soc_kwh', soc)
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to a versioned dictionary."""
+        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        return {'schema_version': SCHEMA_VERSION, 'type': 'battery', **values}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> 'BatterySpec':
+        """Deserialize with an exact field set."""
+        names = [f.name for f in fields(cls)]
+        obj = _parse_obj(data, 'battery', set(names))
+        return cls(**{name: obj[name] for name in names})
+
+
+@dataclass(frozen=True)
+class SolarSystem:
+    """Optional PV array; its generation is a separate profile, never negative load."""
+
+    system_id: str
+    peak_kw: float
+
+    def __post_init__(self) -> None:
+        _check_id(self.system_id, 'Solar system')
+        object.__setattr__(self, 'peak_kw', _check_positive(self.peak_kw, 'peak_kw'))
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to a versioned dictionary."""
+        return {'schema_version': SCHEMA_VERSION, 'type': 'solar',
+                'system_id': self.system_id, 'peak_kw': self.peak_kw}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> 'SolarSystem':
+        """Deserialize with an exact field set."""
+        obj = _parse_obj(data, 'solar', {'system_id', 'peak_kw'})
+        return cls(obj['system_id'], obj['peak_kw'])
+
+
+@dataclass(frozen=True)
+class EnergyFlows:
+    """Nonnegative kWh flows kept apart; supply must equal use within 1e-9 kWh.
+
+    load + battery_charge + grid_export = generation + battery_discharge + grid_import
+    """
+
+    load_kwh: float
+    generation_kwh: float = 0.0
+    grid_import_kwh: float = 0.0
+    grid_export_kwh: float = 0.0
+    battery_charge_kwh: float = 0.0
+    battery_discharge_kwh: float = 0.0
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            _check_positive(getattr(self, f.name), f.name, allow_zero=True)
+        used = self.load_kwh + self.battery_charge_kwh + self.grid_export_kwh
+        supplied = self.generation_kwh + self.battery_discharge_kwh + self.grid_import_kwh
+        if abs(used - supplied) > 1e-9:
+            raise ValidationError(f'Energy balance broken: used {used} != supplied {supplied}')
+
+
 class House:
-    """A meter and devices with distinct identifiers."""
+    """A meter and devices with distinct identifiers; battery and solar are optional."""
 
     def __init__(self, house_id: str, meter: EnergyMeter,
-                 devices: list[Device] | None = None, *, synthetic: bool | None = None) -> None:
+                 devices: list[Device] | None = None, *, synthetic: bool | None = None,
+                 battery: BatterySpec | None = None, solar: SolarSystem | None = None) -> None:
         self.house_id = _check_id(house_id, 'House')
         self.meter = meter
         self.devices = list(devices or [])
+        self.battery, self.solar = battery, solar
         if synthetic is not None and type(synthetic) is not bool:
             raise ValidationError('House synthetic flag must be a boolean')
         self.synthetic = synthetic
@@ -404,22 +492,31 @@ class House:
             raise ValidationError('Device ids must be unique')
 
     def to_dict(self) -> dict[str, object]:
-        """Serialize house, its meter and devices to a versioned dictionary."""
-        data = {'schema_version': SCHEMA_VERSION, 'type': 'house', 'house_id': self.house_id,
-                'meter': self.meter.to_dict(), 'devices': [d.to_dict() for d in self.devices]}
+        """Serialize house, its meter and devices; version 2 only when battery/solar exist."""
+        extras = {k: v.to_dict() for k, v in (('battery', self.battery), ('solar', self.solar))
+                  if v is not None}
+        data = {'schema_version': 2 if extras else SCHEMA_VERSION, 'type': 'house',
+                'house_id': self.house_id, 'meter': self.meter.to_dict(),
+                'devices': [d.to_dict() for d in self.devices], **extras}
         if self.synthetic is not None:
             data['synthetic'] = self.synthetic
         return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> 'House':
-        """Deserialize house with strict validation of nested meter and devices."""
-        obj = _parse_obj(data, 'house', {'house_id', 'meter', 'devices'}, {'synthetic'})
+        """Deserialize house v1 or house v2 with at least one energy system."""
+        v2 = isinstance(data, Mapping) and data.get('schema_version') == 2
+        optional = {'synthetic', 'battery', 'solar'} if v2 else {'synthetic'}
+        obj = _parse_obj(data, 'house', {'house_id', 'meter', 'devices'}, optional, (1, 2))
+        if v2 and not {'battery', 'solar'}.intersection(obj):
+            raise ValidationError('House schema v2 requires a battery or solar system')
         if ('synthetic' in obj and type(obj['synthetic']) is not bool
                 or not isinstance(obj['devices'], list)):
             raise ValidationError('Invalid synthetic flag or devices list in House')
         return cls(obj['house_id'], EnergyMeter.from_dict(obj['meter']),
-                   [Device.from_dict(d) for d in obj['devices']], synthetic=obj.get('synthetic'))
+                   [Device.from_dict(d) for d in obj['devices']], synthetic=obj.get('synthetic'),
+                   battery=BatterySpec.from_dict(obj['battery']) if 'battery' in obj else None,
+                   solar=SolarSystem.from_dict(obj['solar']) if 'solar' in obj else None)
 
 
 class TariffValidationError(TariffError, ValidationError):
