@@ -1,10 +1,9 @@
 # Передача W7-A — BatterySpec і конфігурації енергетичних сценаріїв
 
-Авторка: Маргарита. Reviewer: @ass aa. Наступний власник ролі A: _вказати_.
+Авторка — Маргарита. Ревʼюер і наступний власник ролі A — Андрій.
 Завдання: W7-A. Покриття: R01, R02, R04, R08, R13.
-Гілка `marharyta/w7`, ціль PR — `main`. База — `anna/w6` (W6-A, коміт `08695de`), бо
-W6 ще не злито. Перевірено злиття разом з `marharyta/w6` (W6-A + W6-B + W6-E) і
-`feature/andrii-w6-D-pivots`: конфліктів немає, 334 тести OK.
+Гілка `marharyta/w7`, ціль [PR #34](https://github.com/gingerrs/energy_home/pull/34) — `main`.
+W6-A вже входить до `main`.
 
 ## Результат
 
@@ -61,8 +60,9 @@ JSON: `{"schema_version": 1, "type": "battery", ...6 полів}`. Зайве, �
 | 1 | `house_id`, `meter`, `devices`, `synthetic?` | будинок без батареї й сонця — як раніше |
 | 2 | ті самі + `battery?`, `solar?` | лише якщо є батарея чи сонце |
 
-Старий `config/house.json` і сценарії W6-B (v1) читаються й зберігаються побайтово як
-раніше. Ключ `battery` у v1 або версія 3 дають `ValidationError`.
+Старий `config/house.json` і сценарії W6-B (v1) зберігають поля при повторному читанні.
+Версія 2 вимагає хоча б одного поля `battery` або `solar`. Ключ `battery` у v1,
+порожня v2 та версія 3 дають `ValidationError`.
 
 ## Пропозиція для C (W7-C), на погодження
 
@@ -99,8 +99,6 @@ house = House.from_dict(json.load(open('config/house_battery.json', encoding='ut
 print(house.battery, house.solar)
 ```
 
-Пройшли всі 306 тестів на базі `anna/w6`: 4 нові, 1 пропущений тест GUI.
-
 ## Обмеження
 
 - `load_scenario` (W6-B) поки передає будинок як є. Батарея з house v2 потрапить у
@@ -111,5 +109,5 @@ print(house.battery, house.solar)
 
 ## До приймання
 
-Злити W6-A, погодити поля `BatteryResult`/`DispatchResult` з C, додати посилання на PR,
-провести review й усну передачу. Наявність PR ще не означає, що ці кроки пройдено.
+Звірити контракт `BatteryResult`/`DispatchResult` з реалізацією W7-C,
+завершити незалежне ревʼю і передати результати наступному виконавцю.
