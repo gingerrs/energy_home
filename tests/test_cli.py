@@ -44,6 +44,14 @@ class TestCli(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         self.assertEqual(result.stdout, (ROOT / 'docs/demo1/expected_small.txt').read_text())
 
+    def test_w7_hourly_fixture_uses_declared_step(self):
+        self.path = ROOT / 'data/demo/w7/historical-hourly.csv'
+        result = self.report('--tariff', 'single')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Інтервалів: 192\nЕнергія: 177.4372 kWh\nВартість: 443.59 UAH',
+                      result.stdout)
+        self.assertIn('Пропущено інтервалів у спостереженому періоді: 0\n', result.stdout)
+
     def test_three_tariffs_use_real_rates(self):
         for tariff, cost in [('single', '2.50'), ('two_zone', '1.25'), ('three_zone', '1.00')]:
             with self.subTest(tariff=tariff):
