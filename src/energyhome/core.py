@@ -5,13 +5,14 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
-from itertools import accumulate, product
+from itertools import accumulate, product, repeat
 from math import floor, isfinite, prod
 from typing import TYPE_CHECKING
 
 from energyhome.domain import (
-    CyclicDevice, EnergyError, LoadProfile, OptimizationRequest, OptimizationResult, SavingsResult,
-    Schedule, ScheduleConflictError, ScheduledRun, Tariff, ValidationError,
+    BatterySpec, CyclicDevice, EnergyError, EnergyFlows, LoadProfile, OptimizationRequest,
+    OptimizationResult, SavingsResult, Schedule, ScheduleConflictError, ScheduledRun, Tariff,
+    ValidationError,
 )
 
 if TYPE_CHECKING:
@@ -32,8 +33,9 @@ class CostBreakdown:
 
 
 def _money(value: Fraction) -> float:
-    """Round nonnegative UAH half up to cents, without intermediate float rounding."""
-    return floor(value * 100 + Fraction(1, 2)) / 100
+    """Round signed UAH half up to cents, without intermediate float rounding."""
+    rounded = floor(abs(value) * 100 + Fraction(1, 2)) / 100
+    return -rounded if value < 0 and rounded else rounded
 
 
 def _breakdown(energy: dict[str, Fraction], costs: dict[str, Fraction],
@@ -357,3 +359,129 @@ def detect_events(
             events.append(Event(timestamp=timestamp, device_id=label, event_type="off"))
 
     return tuple(events)
+
+
+
+@dataclass(frozen=True)
+class DispatchPolicy:
+    """Simple tariff-threshold dispatch rule (not optimal)."""
+
+    charge_below_rate: float
+    discharge_above_rate: float
+
+    def __post_init__(self) -> None:
+        for rate in (self.charge_below_rate, self.discharge_above_rate):
+            if type(rate) not in (int, float) or not 0 <= rate < float('inf'):
+                raise ValidationError('Dispatch thresholds must be finite nonnegative rates')
+        if self.charge_below_rate >= self.discharge_above_rate:
+            raise ValidationError('charge_below_rate must be less than discharge_above_rate')
+
+
+@dataclass(frozen=True)
+class BatteryResult:
+    """Interval times, charge/discharge powers, grid energies, losses and SOC (N+1)."""
+
+    soc_kwh: list[float]
+    charge_kw: list[float]
+    discharge_kw: list[float]
+    timestamps: list[datetime]
+    grid_import_kwh: list[float]
+    grid_export_kwh: list[float]
+    loss_kwh: list[float]
+
+
+@dataclass(frozen=True)
+class DispatchResult:
+    """Battery output, total energy flows and costs, and cumulative net savings."""
+
+    battery: BatteryResult
+    flows: EnergyFlows
+    cost_uah: float
+    baseline_cost_uah: float
+    net_savings_uah: float
+    restoration_cost_uah: float
+    cumulative_savings_uah: list[float]
+
+
+def simulate_battery(
+    load: LoadProfile,
+    tariff: Tariff,
+    battery: BatterySpec,
+    policy: DispatchPolicy,
+    generation: LoadProfile | None = None,
+) -> DispatchResult:
+    """Simulate battery charge/discharge under a deterministic tariff policy."""
+    if generation is not None and (
+        generation.resolution_minutes != load.resolution_minutes
+        or generation.timestamps != load.timestamps
+    ):
+        raise ValidationError('Generation profile must match load grid')
+
+    step = Fraction(load.resolution_minutes, 60)
+    cap, initial_soc = Fraction(str(battery.capacity_kwh)), Fraction(str(battery.initial_soc_kwh))
+    soc = initial_soc
+    eta_c, eta_d = Fraction(str(battery.eta_charge)), Fraction(str(battery.eta_discharge))
+    max_c, max_d = Fraction(str(battery.charge_kw)), Fraction(str(battery.discharge_kw))
+
+    charge_rate = Fraction(str(policy.charge_below_rate))
+    discharge_rate = Fraction(str(policy.discharge_above_rate))
+    cheapest_rate = None
+    soc_s = [float(soc)]
+    chg_s, dis_s = [], []
+    imports, exports, losses = [], [], []
+    cumulative = []
+    tot_ld = tot_gen = tot_imp = tot_exp = tot_chg = tot_dis = Fraction()
+    base_cost = sim_cost = Fraction()
+
+    gen_power = generation.power_kw if generation is not None else repeat(0.0, len(load))
+    for (ts, p_load), p_gen in zip(load, gen_power, strict=True):
+        ld = Fraction(str(p_load))
+        gen = Fraction(str(p_gen))
+        rate = Fraction(str(tariff.rate_at(ts)))
+        cheapest_rate = rate if cheapest_rate is None else min(cheapest_rate, rate)
+        net_ld = max(Fraction(), ld - gen)
+        chg = dis = Fraction()
+        previous_soc = soc
+
+        if rate <= charge_rate and soc < cap:
+            chg = min(max_c, (cap - soc) / (eta_c * step))
+            soc += chg * eta_c * step
+        elif rate >= discharge_rate and soc > 0 and net_ld > 0:
+            dis = min(max_d, net_ld, (soc * eta_d) / step)
+            soc -= (dis / eta_d) * step
+
+        balance = ld + chg - gen - dis
+        imp, exp = max(Fraction(), balance), max(Fraction(), -balance)
+        tot_ld, tot_gen = tot_ld + ld * step, tot_gen + gen * step
+        tot_imp, tot_exp = tot_imp + imp * step, tot_exp + exp * step
+        tot_chg, tot_dis = tot_chg + chg * step, tot_dis + dis * step
+        base_cost += net_ld * step * rate
+        sim_cost += imp * step * rate
+        soc_s.append(float(soc))
+        chg_s.append(float(chg))
+        dis_s.append(float(dis))
+        imports.append(float(imp * step))
+        exports.append(float(exp * step))
+        losses.append(float((chg - dis) * step - (soc - previous_soc)))
+        cumulative.append(_money(base_cost - sim_cost))
+
+    flows = EnergyFlows(
+        load_kwh=float(tot_ld),
+        generation_kwh=float(tot_gen),
+        grid_import_kwh=float(tot_imp),
+        grid_export_kwh=float(tot_exp),
+        battery_charge_kwh=float(tot_chg),
+        battery_discharge_kwh=float(tot_dis),
+    )
+    deficit = max(Fraction(), initial_soc - soc)
+    restore = deficit / eta_c * (cheapest_rate or Fraction())
+    net_saved = _money(base_cost - sim_cost - restore)
+    if cumulative:
+        cumulative[-1] = net_saved
+    battery_result = BatteryResult(
+        soc_s, chg_s, dis_s, list(load.timestamps), imports, exports, losses,
+    )
+    return DispatchResult(
+        battery_result, flows, _money(sim_cost), _money(base_cost), net_saved, _money(restore),
+        cumulative,
+    )
