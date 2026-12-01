@@ -69,7 +69,8 @@ class TestBatteryW7(unittest.TestCase):
         self.assertEqual(house.to_dict(), data)
         example = json.loads((HOUSE_V1.parent / 'house_battery.json').read_text(encoding='utf-8'))
         self.assertEqual(House.from_dict(example).battery, battery())
-        for bad in ({**data, 'battery': battery().to_dict()}, {**data, 'schema_version': 3}):
+        for bad in ({**data, 'battery': battery().to_dict()}, {**data, 'schema_version': 2},
+                    {**data, 'schema_version': 3}):
             with self.subTest(version=bad['schema_version']), self.assertRaises(ValidationError):
                 House.from_dict(bad)
 
