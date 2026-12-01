@@ -504,10 +504,12 @@ class House:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> 'House':
-        """Deserialize house v1 (no storage) or v2 (optional battery and solar)."""
+        """Deserialize house v1 or house v2 with at least one energy system."""
         v2 = isinstance(data, Mapping) and data.get('schema_version') == 2
         optional = {'synthetic', 'battery', 'solar'} if v2 else {'synthetic'}
         obj = _parse_obj(data, 'house', {'house_id', 'meter', 'devices'}, optional, (1, 2))
+        if v2 and not {'battery', 'solar'}.intersection(obj):
+            raise ValidationError('House schema v2 requires a battery or solar system')
         if ('synthetic' in obj and type(obj['synthetic']) is not bool
                 or not isinstance(obj['devices'], list)):
             raise ValidationError('Invalid synthetic flag or devices list in House')
@@ -802,7 +804,12 @@ class Schedule:
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> 'Schedule':
         """Deserialize schedule with strict schema and ISO-8601 timestamp validation."""
-        obj = _parse_obj(data, 'schedule', {'device_ids', 'runs'})
+        obj = _parse_obj(data, 'schedule', {'device_ids', 'runs'}, {'units'})
+        if 'units' in obj:
+            units = obj['units']
+            if (not isinstance(units, Mapping) or set(units) != {'duration', 'timezone'}
+                    or units['duration'] != 'minutes' or not isinstance(units['timezone'], str)):
+                raise ValidationError('Invalid units in schedule export')
         if not isinstance(obj['device_ids'], list) or not isinstance(obj['runs'], list):
             raise ValidationError('device_ids and runs must be lists')
         runs: list[ScheduledRun] = []
@@ -852,3 +859,4 @@ class OptimizationResult:
 
     schedule: Schedule
     savings: SavingsResult
+    baseline_schedule: Schedule | None = None
