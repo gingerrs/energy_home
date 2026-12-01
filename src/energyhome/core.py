@@ -357,3 +357,122 @@ def detect_events(
             events.append(Event(timestamp=timestamp, device_id=label, event_type="off"))
 
     return tuple(events)
+
+try: #поки W7-A не замержено
+    from energyhome.domain import BatterySpec, EnergyFlows
+except ImportError:
+    @dataclass(frozen=True)
+    class BatterySpec:
+        capacity_kwh: float
+        initial_soc_kwh: float
+        charge_kw: float
+        discharge_kw: float
+        eta_charge: float
+        eta_discharge: float
+
+    @dataclass(frozen=True)
+    class EnergyFlows:
+        load_kwh: float
+        generation_kwh: float = 0.0
+        grid_import_kwh: float = 0.0
+        grid_export_kwh: float = 0.0
+        battery_charge_kwh: float = 0.0
+        battery_discharge_kwh: float = 0.0
+
+@dataclass(frozen=True)
+class DispatchPolicy:
+    """Simple tariff-threshold dispatch rule (not optimal)."""
+
+    charge_below_rate: float
+    discharge_above_rate: float
+
+
+@dataclass(frozen=True)
+class BatteryResult:
+    """Interval battery SOC (N+1) and charge/discharge powers."""
+
+    soc_kwh: list[float]
+    charge_kw: list[float]
+    discharge_kw: list[float]
+
+
+@dataclass(frozen=True)
+class DispatchResult:
+    """Battery simulation output with energy flows and total cost."""
+
+    battery: BatteryResult
+    flows: EnergyFlows
+    cost_uah: float
+    baseline_cost_uah: float
+    net_savings_uah: float
+
+
+def simulate_battery(
+    load: LoadProfile,
+    tariff: Tariff,
+    battery: BatterySpec,
+    policy: DispatchPolicy,
+    generation: LoadProfile | None = None,
+) -> DispatchResult:
+    """Simulate battery charge/discharge under a deterministic tariff policy."""
+    if policy.charge_below_rate >= policy.discharge_above_rate:
+        raise ValidationError('charge_below_rate must be less than discharge_above_rate')
+    if generation is not None and (
+        generation.resolution_minutes != load.resolution_minutes
+        or len(generation) != len(load)
+    ):
+        raise ValidationError('Generation profile must match load grid')
+
+    step = Fraction(load.resolution_minutes, 60)
+    cap, soc = Fraction(str(battery.capacity_kwh)), Fraction(str(battery.initial_soc_kwh))
+    eta_c, eta_d = Fraction(str(battery.eta_charge)), Fraction(str(battery.eta_discharge))
+    max_c, max_d = Fraction(str(battery.charge_kw)), Fraction(str(battery.discharge_kw))
+
+    soc_s = [round(float(soc), 6)]
+    chg_s, dis_s = [], []
+    tot_ld = tot_gen = tot_imp = tot_exp = tot_chg = tot_dis = Fraction()
+    base_cost = sim_cost = Fraction()
+
+    gen_iter = iter(generation) if generation is not None else None
+    for ts, p_load in load:
+        ld = Fraction(str(p_load))
+        gen = Fraction(str(next(gen_iter)[1])) if gen_iter is not None else Fraction()
+        rate = Fraction(str(tariff.rate_at(ts)))
+        net_ld = max(Fraction(), ld - gen)
+        chg = dis = Fraction()
+
+        if rate <= Fraction(str(policy.charge_below_rate)) and soc < cap:
+            chg = min(max_c, (cap - soc) / (eta_c * step))
+            soc += chg * eta_c * step
+        elif rate >= Fraction(str(policy.discharge_above_rate)) and soc > 0 and net_ld > 0:
+            dis = min(max_d, net_ld, (soc * eta_d) / step)
+            soc -= (dis / eta_d) * step
+
+        balance = ld + chg - gen - dis
+        imp, exp = max(Fraction(), balance), max(Fraction(), -balance)
+        tot_ld, tot_gen = tot_ld + ld * step, tot_gen + gen * step
+        tot_imp, tot_exp = tot_imp + imp * step, tot_exp + exp * step
+        tot_chg, tot_dis = tot_chg + chg * step, tot_dis + dis * step
+        base_cost += max(Fraction(), ld - gen) * step * rate
+        sim_cost += imp * step * rate
+        soc_s.append(round(float(soc), 6))
+        chg_s.append(round(float(chg), 6))
+        dis_s.append(round(float(dis), 6))
+
+    flows = EnergyFlows(
+        load_kwh=round(float(tot_ld), 9),
+        generation_kwh=round(float(tot_gen), 9),
+        grid_import_kwh=round(float(tot_imp), 9),
+        grid_export_kwh=round(float(tot_exp), 9),
+        battery_charge_kwh=round(float(tot_chg), 9),
+        battery_discharge_kwh=round(float(tot_dis), 9),
+    )
+    delta_soc = soc - Fraction(str(battery.initial_soc_kwh))
+    restore = (
+        (-delta_soc / eta_c) * Fraction(str(policy.charge_below_rate))
+        if delta_soc < 0 else Fraction()
+    )
+    net_saved = round(float(base_cost - sim_cost - restore), 2)
+    return DispatchResult(
+        BatteryResult(soc_s, chg_s, dis_s), flows, _money(sim_cost), _money(base_cost), net_saved,
+    )
