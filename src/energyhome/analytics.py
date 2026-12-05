@@ -529,3 +529,172 @@ def compare_schedule_summary(before: LoadProfile, after: LoadProfile,
     table.attrs = {'delta': 'before - after; cost saving is not energy saving',
                    'units': {'cost_uah': 'UAH', 'energy_kwh': 'kWh', 'peak_kw': 'kW'}}
     return table
+
+
+def plot_heatmap(
+    pivot_df: DataFrame,
+    output_path: Path | str | None = None,
+    *,
+    title: str = "Теплова карта навантаження (день × година)",
+) -> Figure:
+    """Побудувати heatmap день×година з pivot-таблиці W6."""
+    import numpy as np
+    from matplotlib.figure import Figure
+
+    fig, ax = plt.subplots(figsize=(10, 4)) if False else (Figure(figsize=(10, 4)), None)
+    ax = fig.add_subplot(111)
+
+    if pivot_df.empty:
+        ax.set_title(title)
+        ax.text(0.5, 0.5, "Немає даних для побудови теплової карти", ha="center", va="center")
+        ax.set_axis_off()
+        if output_path is not None:
+            fig.savefig(output_path, bbox_inches="tight")
+        return fig
+
+    unit = pivot_df.attrs.get("unit", "kW")
+    data = pivot_df.to_numpy(dtype=float)
+    mesh = ax.pcolormesh(
+        np.arange(data.shape[1] + 1),
+        np.arange(data.shape[0] + 1),
+        data,
+        shading="flat",
+    )
+    cbar = fig.colorbar(mesh, ax=ax)
+    cbar.set_label(f"Середня потужність ({unit})")
+
+    ax.set_title(title)
+    ax.set_xlabel("Година доби")
+    ax.set_ylabel("Дата")
+    ax.set_xticks(np.arange(data.shape[1]) + 0.5)
+    ax.set_xticklabels([str(c) for c in pivot_df.columns])
+    ax.set_yticks(np.arange(data.shape[0]) + 0.5)
+    ax.set_yticklabels([str(idx) for idx in pivot_df.index])
+
+    if output_path is not None:
+        fig.savefig(output_path, bbox_inches="tight")
+    return fig
+
+
+def plot_histogram(
+    values: Sequence[float],
+    *,
+    bins: int | Sequence[float] = 10,
+    unit: str = "kW",
+    title: str = "Розподіл навантаження",
+    output_path: Path | str | None = None,
+) -> Figure:
+    """Побудувати гістограму розподілу навантаження з одиницями та bins."""
+    import numpy as np
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(8, 4))
+    ax = fig.add_subplot(111)
+
+    series = [float(v) for v in values if v is not None and isfinite(float(v))]
+    ax.set_title(title)
+    ax.set_xlabel(f"Значення ({unit})")
+    ax.set_ylabel("Кількість інтервалів")
+
+    if not series:
+        ax.text(0.5, 0.5, "Немає даних для гістограми", ha="center", va="center")
+        if output_path is not None:
+            fig.savefig(output_path, bbox_inches="tight")
+        return fig
+
+    if np.ptp(series) == 0.0:
+        ax.hist(series, bins=1, edgecolor="black")
+    else:
+        ax.hist(series, bins=bins, edgecolor="black")
+    ax.grid(True, axis="y", linestyle="--", alpha=0.5)
+
+    if output_path is not None:
+        fig.savefig(output_path, bbox_inches="tight")
+    return fig
+
+
+def battery_scenario_summary(
+    battery_result: object,
+) -> DataFrame:
+    """Сформувати сценарну таблицю battery / no-battery на основі результату симуляції."""
+    import pandas as pd
+
+    if hasattr(battery_result, "battery") and hasattr(battery_result, "flows"):
+        battery = battery_result.battery
+        flows = battery_result.flows
+        baseline_cost = float(getattr(battery_result, "baseline_cost_uah", 0.0))
+        battery_cost = float(getattr(battery_result, "cost_uah", 0.0))
+        net_savings = float(getattr(battery_result, "net_savings_uah", baseline_cost - battery_cost))
+        load_kwh = float(getattr(flows, "load_kwh", 0.0))
+        import_kwh = float(getattr(flows, "grid_import_kwh", 0.0))
+        export_kwh = float(getattr(flows, "grid_export_kwh", 0.0))
+    else:
+        battery = battery_result
+        imports = getattr(battery, "grid_import_kwh", [])
+        exports = getattr(battery, "grid_export_kwh", [])
+        import_kwh = float(sum(imports))
+        export_kwh = float(sum(exports))
+        load_kwh = import_kwh
+        baseline_cost = 0.0
+        battery_cost = 0.0
+        net_savings = 0.0
+
+    soc_values = list(getattr(battery, "soc_kwh", []))
+    table = pd.DataFrame(
+        {
+            "cost_uah": [baseline_cost, battery_cost, net_savings],
+            "grid_import_kwh": [load_kwh, import_kwh, load_kwh - import_kwh],
+            "grid_export_kwh": [0.0, export_kwh, export_kwh],
+            "final_soc_kwh": [0.0, soc_values[-1] if soc_values else 0.0, 0.0],
+        },
+        index=pd.Index(["no_battery", "battery", "delta"], name="scenario"),
+        dtype="float64",
+    )
+    table.attrs["units"] = {
+        "cost_uah": "UAH",
+        "grid_import_kwh": "kWh",
+        "grid_export_kwh": "kWh",
+        "final_soc_kwh": "kWh",
+    }
+    return table
+
+
+def plot_savings_curve(
+    cumulative_savings_uah: Sequence[float],
+    *,
+    timestamps: Sequence[datetime] | None = None,
+    output_path: Path | str | None = None,
+    title: str = "Кумулятивна економія (UAH)",
+) -> Figure:
+    """Побудувати криву накопиченої економії з кінцевою точкою рівною підсумковій економії."""
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(10, 4))
+    ax = fig.add_subplot(111)
+
+    values = [float(v) for v in cumulative_savings_uah]
+    ax.set_title(title)
+    ax.set_ylabel("Економія (UAH)")
+
+    if not values:
+        ax.set_xlabel("Крок")
+        ax.text(0.5, 0.5, "Немає даних економії", ha="center", va="center")
+        if output_path is not None:
+            fig.savefig(output_path, bbox_inches="tight")
+        return fig
+
+    if timestamps is not None and len(timestamps) == len(values):
+        x_vals: Sequence[object] = list(timestamps)
+        ax.set_xlabel("Час")
+    else:
+        x_vals = list(range(1, len(values) + 1))
+        ax.set_xlabel("Інтервал")
+
+    ax.plot(x_vals, values, marker="o", markersize=3, label="Кумулятивна економія")
+    ax.axhline(0.0, linestyle="--", linewidth=0.8, alpha=0.6)
+    ax.grid(True, axis="y", linestyle="--", alpha=0.5)
+    ax.legend(loc="best")
+
+    if output_path is not None:
+        fig.savefig(output_path, bbox_inches="tight")
+    return fig
