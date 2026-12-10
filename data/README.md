@@ -213,10 +213,5 @@ python scripts/prepare_data.py verify                             # звірит
 
 `.gitattributes` закріплює LF для `data/`, `config/` і `tests/fixtures/`: інакше
 Git для Windows (`core.autocrlf=true`) замінює кінці рядків, і SHA-256 розходяться.
-У старому клоні на Windows один раз перезапишіть лише ці файли з репозиторію
-(інші зміни й `data/raw`, `data/generated` не зачіпаються):
-
-```sh
-git rm -r -q --cached data config tests/fixtures
-git checkout HEAD -- data config tests/fixtures
-```
+Якщо у старому клоні Windows контрольні суми розходяться через кінці рядків,
+клонуйте репозиторій в окрему папку й запустіть там `verify`.

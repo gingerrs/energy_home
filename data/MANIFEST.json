@@ -85,11 +85,12 @@
     "data/raw/uci235.zip": {
       "optional": true,
       "sha256": "9f84b46ade8a2d8e1286ec4b2b6c2987a45a755c59f263be3b3b3d10dfbda3ff",
-      "bytes": 132960755
+      "bytes": 20640916
     },
     "data/raw/household_power_consumption.txt": {
       "optional": true,
-      "sha256": "4259c9d7ece5dbee9ab8d53682baac68d791c864f0f64a52b4043cb3b90894b7"
+      "sha256": "4259c9d7ece5dbee9ab8d53682baac68d791c864f0f64a52b4043cb3b90894b7",
+      "bytes": 132960755
     },
     "data/generated/uci_2008.csv": {
       "optional": true,
