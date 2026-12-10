@@ -5,13 +5,15 @@ import json
 import tempfile
 import unittest
 import zipfile
+from dataclasses import asdict
 from pathlib import Path
 
 from energyhome.dataio import (
     DataImporterError, QualityReport, SourceConfig, export_csv, generate_consumption_scenario,
-    iter_clean_readings, iter_meter_csv, load_demo_profile, load_domain_json, resample_readings,
-    save_domain_json,
+    iter_clean_readings, iter_meter_csv, load_demo_profile, load_domain_json, load_scenario,
+    resample_readings, save_domain_json,
 )
+from energyhome.domain import tariffs_to_dict
 from scripts.prepare_data import MANIFEST, file_entry, regenerate_fixtures, verify
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +56,40 @@ class TestDataW8(unittest.TestCase):
         plain = list(iter_meter_csv(csv_path, config))
         self.assertEqual(list(iter_meter_csv(gz_path, config)), plain)
         self.assertEqual(list(iter_meter_csv(self.tmp / 'normal.zip', config)), plain)
+
+    def test_battery_solar_scenario_json_roundtrip(self) -> None:
+        payload = load_domain_json(ROOT / 'config/scenarios/known_savings.json')
+        house = load_domain_json(ROOT / 'config/house_battery.json')
+        payload['house'] = house
+        request = load_scenario(save_domain_json(self.tmp / 'scenario.json', payload))
+        self.assertEqual(request.house.to_dict(), house)
+
+        payload.update(
+            house=request.house.to_dict(),
+            tariffs=tariffs_to_dict({request.tariff.tariff_id: request.tariff}),
+            period=[moment.isoformat() for moment in request.period],
+            step_minutes=request.step_minutes,
+            windows={device_id: asdict(window) for device_id, window in request.windows.items()},
+        )
+        restored = load_scenario(save_domain_json(self.tmp / 'restored.json', payload))
+        self.assertEqual(restored.house.to_dict(), house)
+        self.assertEqual(restored.tariff.to_dict(), request.tariff.to_dict())
+        self.assertEqual(restored.period, request.period)
+        self.assertEqual(restored.step_minutes, request.step_minutes)
+        self.assertEqual(restored.windows, request.windows)
+
+    def test_verify_reports_invalid_quality_step(self) -> None:
+        csv_path = self.tmp / 'meter.csv'
+        csv_path.write_bytes(NORMAL.read_bytes())
+        manifest = {'files': {csv_path.name: file_entry(csv_path)}}
+        quality = csv_path.with_suffix('.quality.json')
+        for payload in ({}, {'step_minutes': True}, {'step_minutes': 0}):
+            with self.subTest(payload=payload):
+                save_domain_json(quality, payload)
+                problems = verify(manifest, self.tmp)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(quality.name, problems[0])
+                self.assertIn('step_minutes', problems[0])
 
     def test_boundary_chunk_partial_bucket_and_malformed_source(self) -> None:
         config = SourceConfig(step_minutes=15)
