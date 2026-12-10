@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from .core import (
-    CostBreakdown, calculate_cost, compare_tariffs, mean_price,
+    CostBreakdown, DispatchResult, calculate_cost, compare_tariffs, mean_price,
     merge_cost_breakdowns, profile_metrics,
 )
 from .dataio import clean_readings
@@ -529,3 +529,110 @@ def compare_schedule_summary(before: LoadProfile, after: LoadProfile,
     table.attrs = {'delta': 'before - after; cost saving is not energy saving',
                    'units': {'cost_uah': 'UAH', 'energy_kwh': 'kWh', 'peak_kw': 'kW'}}
     return table
+
+
+def _finish_plot(fig, ax, has_data, output_path) -> Figure:
+    if not has_data:
+        ax.text(0.5, 0.5, "Немає даних", ha="center", va="center")
+    if output_path is not None:
+        fig.savefig(output_path, bbox_inches="tight")
+    return fig
+
+
+def plot_heatmap(
+    pivot_df: DataFrame,
+    output_path: Path | str | None = None,
+    *,
+    title: str = "Теплова карта навантаження (день × година)",
+) -> Figure:
+    """Побудувати теплову карту день × година з pivot-таблиці W6."""
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(10, 4))
+    ax = fig.subplots()
+    ax.set(title=title, xlabel="Година доби", ylabel="Дата")
+    if not pivot_df.empty:
+        image = ax.imshow(pivot_df.to_numpy(dtype=float), origin="lower", aspect="auto",
+                          interpolation="nearest")
+        unit = pivot_df.attrs.get("unit", "kW")
+        fig.colorbar(image, ax=ax, label=f"Середня потужність ({unit})")
+        ax.set_xticks(range(len(pivot_df.columns)), pivot_df.columns.astype(str))
+        ax.set_yticks(range(len(pivot_df.index)), pivot_df.index.astype(str))
+    return _finish_plot(fig, ax, not pivot_df.empty, output_path)
+
+
+def plot_histogram(
+    values: Sequence[float],
+    *,
+    bins: int | Sequence[float] = 10,
+    unit: str = "kW",
+    title: str = "Розподіл навантаження",
+    output_path: Path | str | None = None,
+) -> Figure:
+    """Побудувати гістограму розподілу навантаження."""
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(8, 4))
+    ax = fig.subplots()
+    ax.set(title=title, xlabel=f"Значення ({unit})", ylabel="Кількість інтервалів")
+    series = [value for value in map(float, (v for v in values if v is not None))
+              if isfinite(value)]
+    if series:
+        ax.hist(series, bins=bins, edgecolor="black")
+        ax.grid(True, axis="y", linestyle="--", alpha=0.5)
+    return _finish_plot(fig, ax, bool(series), output_path)
+
+
+def battery_scenario_summary(battery_result: DispatchResult) -> DataFrame:
+    """Порівняти потоки й витрати; delta показує різницю до та після."""
+    import pandas as pd
+
+    flows = battery_result.flows
+    baseline_import = battery_result.baseline_grid_import_kwh
+    baseline_export = battery_result.baseline_grid_export_kwh
+    if baseline_import is None or baseline_export is None:
+        if flows.generation_kwh:
+            raise ValueError("Для сонячного сценарію потрібні потоки до встановлення батареї")
+        baseline_import, baseline_export = flows.load_kwh, 0.0
+    restoration = battery_result.restoration_cost_uah
+    final_soc = battery_result.battery.soc_kwh[-1]
+    table = pd.DataFrame({
+        "cost_uah": [battery_result.baseline_cost_uah, battery_result.cost_uah,
+                     battery_result.net_savings_uah],
+        "grid_import_kwh": [baseline_import, flows.grid_import_kwh,
+                            baseline_import - flows.grid_import_kwh],
+        "grid_export_kwh": [baseline_export, flows.grid_export_kwh,
+                            baseline_export - flows.grid_export_kwh],
+        "final_soc_kwh": [0.0, final_soc, -final_soc],
+        "restoration_cost_uah": [0.0, restoration, -restoration],
+    }, index=pd.Index(["no_battery", "battery", "delta"], name="scenario"), dtype="float64")
+    table.attrs["units"] = {
+        column: "UAH" if column.endswith("_uah") else "kWh" for column in table.columns
+    }
+    table.attrs["delta"] = "no_battery - battery; cost_uah includes the restoration adjustment"
+    return table
+
+
+def plot_savings_curve(
+    cumulative_savings_uah: Sequence[float],
+    *,
+    timestamps: Sequence[datetime] | None = None,
+    output_path: Path | str | None = None,
+    title: str = "Кумулятивна економія (UAH)",
+) -> Figure:
+    """Побудувати криву накопиченої економії симуляції."""
+    from matplotlib.figure import Figure
+
+    values = [float(value) for value in cumulative_savings_uah]
+    if timestamps is not None and len(timestamps) != len(values):
+        raise ValueError("Кожному значенню економії має відповідати одна часова мітка")
+    fig = Figure(figsize=(10, 4))
+    ax = fig.subplots()
+    ax.set(title=title, ylabel="Економія (UAH)",
+           xlabel="Час" if timestamps is not None else "Інтервал")
+    if values:
+        x = timestamps if timestamps is not None else range(1, len(values) + 1)
+        ax.plot(x, values, marker="o", markersize=3)
+        ax.axhline(0.0, linestyle="--", linewidth=0.8, alpha=0.6)
+        ax.grid(True, axis="y", linestyle="--", alpha=0.5)
+    return _finish_plot(fig, ax, bool(values), output_path)
