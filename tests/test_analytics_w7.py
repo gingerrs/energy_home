@@ -102,12 +102,6 @@ class TestAnalyticsW7(unittest.TestCase):
         self.assertIsInstance(dispatch.battery, BatteryResult)
         self.assertIsInstance(dispatch.flows, EnergyFlows)
 
-        expected_final_saving = (
-            dispatch.cumulative_savings_uah[-1]
-            if dispatch.cumulative_savings_uah
-            else dispatch.net_savings_uah
-        )
-
         with tempfile.TemporaryDirectory() as tmp_dir:
             curve_path = Path(tmp_dir) / "savings_curve.png"
             fig_curve = plot_savings_curve(
@@ -119,7 +113,7 @@ class TestAnalyticsW7(unittest.TestCase):
             line = fig_curve.axes[0].lines[0]
             self.assertAlmostEqual(
                 float(line.get_ydata()[-1]),
-                float(expected_final_saving),
+                dispatch.net_savings_uah,
                 places=6,
             )
             self.assertTrue(curve_path.exists())
@@ -129,6 +123,31 @@ class TestAnalyticsW7(unittest.TestCase):
         self.assertIn("battery", summary_df.index)
         self.assertIn("delta", summary_df.index)
         self.assertIn("cost_uah", summary_df.columns)
+        self.assertGreater(dispatch.restoration_cost_uah, 0.0)
+        self.assertEqual(summary_df.loc["battery", "restoration_cost_uah"],
+                         dispatch.restoration_cost_uah)
+        self.assertAlmostEqual(summary_df.loc["delta", "cost_uah"],
+                               dispatch.baseline_cost_uah - dispatch.cost_uah
+                               - dispatch.restoration_cost_uah, delta=0.01)
+
+    def test_battery_summary_uses_solar_in_baseline(self) -> None:
+        load = _make_profile(hours=1, power_kw=2.0)
+        generation = LoadProfile(load.timestamps, [0.0, 3.0, 0.0, 3.0], 15)
+        battery = BatterySpec(
+            capacity_kwh=5.0, initial_soc_kwh=1.0, charge_kw=2.0, discharge_kw=2.0,
+            eta_charge=0.95, eta_discharge=0.95,
+        )
+        dispatch = simulate_battery(load, _make_tariff(), battery, DispatchPolicy(3.0, 4.0),
+                                    generation=generation)
+        summary = battery_scenario_summary(dispatch)
+        self.assertEqual(summary.loc["no_battery", "grid_import_kwh"], 1.0)
+        self.assertEqual(summary.loc["no_battery", "grid_export_kwh"], 0.5)
+        self.assertEqual(summary.loc["battery", "grid_export_kwh"], 0.5)
+        self.assertGreater(summary.loc["delta", "grid_import_kwh"], 0.0)
+
+    def test_savings_curve_rejects_mismatched_timestamps(self) -> None:
+        with self.assertRaises(ValueError):
+            plot_savings_curve([1.0], timestamps=[])
 
     def test_empty_and_constant_edge_cases(self) -> None:
         """Перевіряє edge-кейси з порожніми та константними даними у headless-режимі."""
@@ -138,8 +157,9 @@ class TestAnalyticsW7(unittest.TestCase):
         self.assertIsInstance(fig_empty_hm, Figure)
 
         const_values = [1.5, 1.5, 1.5, 1.5]
-        fig_const_hist = plot_histogram(const_values, bins=5, unit="kW")
-        self.assertIsInstance(fig_const_hist, Figure)
+        fig_const_hist = plot_histogram(const_values, bins=[0, 1, 2, 3], unit="kW")
+        heights = [bar.get_height() for bar in fig_const_hist.axes[0].patches]
+        self.assertEqual(heights, [0, 4, 0])
 
         fig_empty_curve = plot_savings_curve([])
         self.assertIsInstance(fig_empty_curve, Figure)
