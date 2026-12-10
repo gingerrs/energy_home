@@ -51,18 +51,25 @@ def _breakdown(energy: dict[str, Fraction], costs: dict[str, Fraction],
     )
 
 
+def _cost_for_intervals(
+    readings: Iterable[tuple[datetime, float | Fraction]], tariff: Tariff, step: Fraction,
+) -> CostBreakdown:
+    """Accumulate exact energy and charges at the tariff of each interval start."""
+    energy, costs = {}, {}
+    for timestamp, power_kw in readings:
+        zone = tariff.zone_at(timestamp)
+        power = power_kw if isinstance(power_kw, Fraction) else Fraction(str(power_kw))
+        value = power * step
+        energy[zone] = energy.get(zone, Fraction(0)) + value
+        cost = value * Fraction(str(tariff.rate_at(timestamp)))
+        costs[zone] = costs.get(zone, Fraction(0)) + cost
+    return _breakdown(energy, costs, deepcopy(vars(tariff)) | {'__type__': type(tariff)})
+
+
 def calculate_cost(profile: LoadProfile | None, tariff: Tariff) -> CostBreakdown:
     """Calculate observed interval costs through the tariff API; never round chunks early."""
-    energy, costs = {}, {}
-    if profile is not None and len(profile):
-        step = Fraction(profile.resolution_minutes, 60)
-        for timestamp, power_kw in profile:
-            zone = tariff.zone_at(timestamp)
-            value = Fraction(str(power_kw)) * step
-            energy[zone] = energy.get(zone, Fraction(0)) + value
-            cost = value * Fraction(str(tariff.rate_at(timestamp)))
-            costs[zone] = costs.get(zone, Fraction(0)) + cost
-    return _breakdown(energy, costs, deepcopy(vars(tariff)) | {'__type__': type(tariff)})
+    step = Fraction(profile.resolution_minutes, 60) if profile else Fraction()
+    return _cost_for_intervals(profile or (), tariff, step)
 
 
 def _numpy_energy(profile: LoadProfile | None) -> NDArray[np.object_]:
@@ -130,44 +137,84 @@ def baseline_schedule(request: OptimizationRequest) -> Schedule:
     )
 
 
-def schedule_profile(request: OptimizationRequest, schedule: Schedule) -> LoadProfile:
-    """Build the profile for a complete schedule on the request grid."""
-    start, end = (t.astimezone(UTC) for t in request.period)
+def _schedule_load(
+    request: OptimizationRequest, schedule: Schedule,
+) -> tuple[list[datetime], list[Fraction]]:
+    """Build exact interval loads for a complete schedule, including the original."""
     step = request.step_minutes
+    if type(step) is not int or step <= 0:
+        raise ValidationError('Step must be a positive integer')
+    period = request.period
+    if not isinstance(period, (tuple, list)) or len(period) != 2 or any(
+            not isinstance(t, datetime) or t.utcoffset() is None for t in period):
+        raise ValidationError('Horizon requires timezone-aware boundaries')
+    start, end = (t.astimezone(UTC) for t in period)
+    interval = timedelta(minutes=step)
+    count, remainder = divmod(end - start, interval)
+    if count <= 0 or remainder:
+        raise ValidationError('Horizon must contain a positive whole number of steps')
+
     runs = {run.device_id: run for run in schedule}
-    offsets = range(0, (end - start) // timedelta(minutes=1), step)
-    loads = [Fraction()] * len(offsets)
+    cycle_ids = {d.device_id for d in request.house.devices if isinstance(d, CyclicDevice)}
+    if runs.keys() != cycle_ids or len(runs) != len(schedule):
+        raise ScheduleConflictError('Profile requires one run per cyclic device')
+    offsets = range(0, count * step, step)
+    loads = [Fraction()] * count
     for device in request.house.devices:
         power = Fraction(str(device.power_kw))
         if isinstance(device, CyclicDevice):
             run = runs[device.device_id]
-            first = (run.start - start) // timedelta(minutes=step)
-            slots = range(first, first + run.duration // step)
+            first, remainder = divmod(run.start - start, interval)
+            duration, extra_minutes = divmod(run.duration, step)
+            if run.duration != device.cycle_minutes:
+                raise ScheduleConflictError(f'Cycle duration changed for {device.device_id}')
+            if first < 0 or first + duration > count or remainder or extra_minutes:
+                raise ScheduleConflictError(f'Cycle for {device.device_id} is outside the grid')
+            slots = range(first, first + duration)
         else:
             slots = (i for i, offset in enumerate(offsets) if device.is_on(offset))
         for i in slots:
             loads[i] += power
-    return LoadProfile((start + timedelta(minutes=i) for i in offsets), map(float, loads), step)
+    return [start + timedelta(minutes=i) for i in offsets], loads
 
 
-def evaluate_schedule(request: OptimizationRequest, schedule: Schedule) -> SavingsResult:
-    """Validate a proposed schedule and compare its energy and costs with the original."""
+def schedule_profile(request: OptimizationRequest, schedule: Schedule) -> LoadProfile:
+    """Build a complete load profile on the request grid."""
+    timestamps, loads = _schedule_load(request, schedule)
+    return LoadProfile(timestamps, map(float, loads), request.step_minutes)
+
+
+def _schedule_costs(
+    request: OptimizationRequest, schedule: Schedule,
+) -> tuple[Schedule, CostBreakdown, CostBreakdown]:
+    """Return the original schedule and both cost breakdowns after validation."""
     schedule.validate(request.house, request.windows, request.period, request.step_minutes)
     baseline = baseline_schedule(request)
-    start, end = (t.astimezone(UTC) for t in request.period)
-    step = timedelta(minutes=request.step_minutes)
-    for run in baseline:
-        if run.start - start < timedelta() or (run.start - start) % step or (
-                run.start + timedelta(minutes=run.duration) > end):
-            raise ScheduleConflictError(f'Original cycle for {run.device_id} is outside the grid')
-    before = calculate_cost(schedule_profile(request, baseline), request.tariff)
-    after = calculate_cost(schedule_profile(request, schedule), request.tariff)
+    step = Fraction(request.step_minutes, 60)
+
+    def cost_for(plan: Schedule) -> CostBreakdown:
+        timestamps, loads = _schedule_load(request, plan)
+        return _cost_for_intervals(zip(timestamps, loads, strict=True), request.tariff, step)
+
+    before, after = cost_for(baseline), cost_for(schedule)
+    return baseline, before, after
+
+
+def _schedule_savings(baseline: Schedule, schedule: Schedule, before: CostBreakdown,
+                      after: CostBreakdown) -> SavingsResult:
+    """Present savings as the difference of the displayed schedule costs."""
     saved = round(before.total_cost - after.total_cost, 2)
     old_runs = {run.device_id: run for run in baseline}
     moved = tuple((old_runs[r.device_id], r) for r in schedule if old_runs[r.device_id] != r)
     return SavingsResult(before.total_cost, after.total_cost, saved,
                          saved / before.total_cost * 100 if before.total_cost else 0.0,
                          before.energy_kwh, after.energy_kwh, moved)
+
+
+def evaluate_schedule(request: OptimizationRequest, schedule: Schedule) -> SavingsResult:
+    """Validate a proposed schedule and compare its energy and costs with the original."""
+    baseline, before, after = _schedule_costs(request, schedule)
+    return _schedule_savings(baseline, schedule, before, after)
 
 
 def _schedule_choices(
@@ -220,11 +267,12 @@ def _valid_schedule(request: OptimizationRequest, schedule: Schedule,
 
 
 def _optimization_result(request: OptimizationRequest, schedule: Schedule) -> OptimizationResult:
-    baseline = baseline_schedule(request)
-    savings = evaluate_schedule(request, schedule)
-    if savings.savings_uah < 0 and _valid_schedule(request, baseline):
-        schedule, savings = baseline, evaluate_schedule(request, baseline)
-    return OptimizationResult(schedule, savings, baseline)
+    baseline, before, after = _schedule_costs(request, schedule)
+    if (sum((after._raw_cost or {}).values()) > sum((before._raw_cost or {}).values())
+            and _valid_schedule(request, baseline)):
+        schedule, after = baseline, before
+    return OptimizationResult(schedule, _schedule_savings(baseline, schedule, before, after),
+                              baseline)
 
 
 def optimize_greedy(request: OptimizationRequest) -> OptimizationResult:
