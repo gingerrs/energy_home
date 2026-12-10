@@ -176,3 +176,47 @@ python -m unittest discover -s tests -v
 `scripts/verify_demo1.py` незалежно підсумовує decimal-потужності та ставки JSON,
 порівнює три реальні CLI-запуски, а також суми 367 добових і 53 тижневих рядків.
 Результат: [verification_fix_all.json](../docs/demo1/verification_fix_all.json).
+
+## W8-B: відтворення на чистому клоні
+
+`data/MANIFEST.json` фіксує для кожного файлу демонстрації SHA-256 і розмір,
+а для CSV ще кількість рядків, перший і останній початок інтервалу та точну
+енергію другої колонки в kWh (`power_kw` або `generation_kw` × крок / 60).
+Файли з `"optional": true` створюються або завантажуються локально
+(`data/raw`, `data/generated`) і перевіряються, лише якщо вони є.
+
+```sh
+python -m pip install -e .
+python scripts/prepare_data.py fixtures --out data/generated/w7   # відтворити набори W7
+python scripts/prepare_data.py verify                             # звірити все наявне
+```
+
+`fixtures` заново генерує п'ять наборів W7 з параметрів їхніх `*.quality.json`
+(`label`, `seed`, `days`, `noise_kw`, `step_minutes`, `period[0]`), копіює
+задану вручну криву `solar-hourly` і звіряє результат з manifest. Обидві команди
+повертають код 0, якщо все збігається, і 1 зі списком файлів, якщо ні.
+
+| Набір | Рядків | Енергія, kWh |
+|---|---:|---:|
+| `meter_15min` | 4 | 1.0 |
+| `w7/normal` | 96 | 22.166 |
+| `w7/peak` | 96 | 44.366 |
+| `w7/low-load` | 96 | 4.406 |
+| `w7/historical-hourly` | 192 | 177.437 |
+| `w7/solar-hourly` (генерація) | 24 | 14.50 |
+| `w7/empty` | 0 | 0.0 |
+| `generated/synthetic_2008` (optional) | 35 136 | 7136.7368225 |
+| `generated/uci_2008` (optional) | 526 845 | 9413.512833… |
+
+Для реального року додайте файли з розділу W4-B, і `verify` перевірить SHA-256
+архіву, розпакованого файлу та очищеного CSV за [контрольним звітом](quality/w4_2008.json).
+
+`.gitattributes` закріплює LF для `data/`, `config/` і `tests/fixtures/`: інакше
+Git для Windows (`core.autocrlf=true`) замінює кінці рядків, і SHA-256 розходяться.
+У старому клоні на Windows один раз перезапишіть лише ці файли з репозиторію
+(інші зміни й `data/raw`, `data/generated` не зачіпаються):
+
+```sh
+git rm -r -q --cached data config tests/fixtures
+git checkout HEAD -- data config tests/fixtures
+```

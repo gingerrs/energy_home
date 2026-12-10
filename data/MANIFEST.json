@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "description": "SHA-256, rows, UTC range and kWh of demo data; optional = generated or downloaded locally (W8-B)",
+  "files": {
+    "data/demo/meter_15min.csv": {
+      "sha256": "318d7d9847111976ea32bde2c44295d14a4fd796251fad61dd2450b459b898da",
+      "bytes": 119,
+      "rows": 4,
+      "first": "2026-01-15T00:00:00Z",
+      "last": "2026-01-15T00:45:00Z",
+      "energy_kwh": "1.0"
+    },
+    "data/demo/w7/empty.csv": {
+      "sha256": "a8448a997c9e96889afff0f7b494a6f2c06d67889e6f5121f7b4260a21ccaaee",
+      "bytes": 57,
+      "rows": 0,
+      "first": null,
+      "last": null,
+      "energy_kwh": "0.0"
+    },
+    "data/demo/w7/empty.quality.json": {
+      "sha256": "cda4a69d0b4db0691f026d48387a3fe9513c43b0dfab7963b8f538a9668e0c1e",
+      "bytes": 950
+    },
+    "data/demo/w7/historical-hourly.csv": {
+      "sha256": "a3211385e037fedac8131743609b9ee7007a91c50e2362619af9de51159d82fa",
+      "bytes": 11807,
+      "rows": 192,
+      "first": "2026-01-15T00:00:00+00:00",
+      "last": "2026-01-22T23:00:00+00:00",
+      "energy_kwh": "177.43724041121181079"
+    },
+    "data/demo/w7/historical-hourly.quality.json": {
+      "sha256": "d3d37499602d0fd59fdec2e28950454b07de26dc47f231926354afcd4ba4e749",
+      "bytes": 951
+    },
+    "data/demo/w7/low-load.csv": {
+      "sha256": "aa2e77e34f5efd1a746f9f8f3b57412a2d6f1ae5671cb9d17dcf36ffba709dd1",
+      "bytes": 9285,
+      "rows": 96,
+      "first": "2026-01-15T00:00:00+00:00",
+      "last": "2026-01-15T23:45:00+00:00",
+      "energy_kwh": "4.40599830507454385325"
+    },
+    "data/demo/w7/low-load.quality.json": {
+      "sha256": "fd5d6bb4261a215733ce48c457e05621270d7f4abcd38bd56ef3a64357ee73a2",
+      "bytes": 1002
+    },
+    "data/demo/w7/normal.csv": {
+      "sha256": "57e8212795bfe91846985fb5213968a2288d7b0402a477ae5bfe36ffcde749bd",
+      "bytes": 5925,
+      "rows": 96,
+      "first": "2026-01-15T00:00:00+00:00",
+      "last": "2026-01-15T23:45:00+00:00",
+      "energy_kwh": "22.1659983050745433775"
+    },
+    "data/demo/w7/normal.quality.json": {
+      "sha256": "0ab6459898f1e81347eb3e6d1a4935b80c28cd3c88d5c29af39340f55c328dd7",
+      "bytes": 951
+    },
+    "data/demo/w7/peak.csv": {
+      "sha256": "a235b9aa64cc9137e3881b90870c29c288c90a8cd4d77269a22a2d08d00ddadc",
+      "bytes": 5880,
+      "rows": 96,
+      "first": "2026-01-15T00:00:00+00:00",
+      "last": "2026-01-15T23:45:00+00:00",
+      "energy_kwh": "44.36599830507454285"
+    },
+    "data/demo/w7/peak.quality.json": {
+      "sha256": "fce2c30525b160076bd5b4d57f1d40e4a4c483658adb67459d2cee0cd0978b36",
+      "bytes": 949
+    },
+    "data/demo/w7/solar-hourly.csv": {
+      "sha256": "8be5fed2b6b5a8c239357e86b1d159f7aca7f8c345f2ab5d66887ecd4f641d52",
+      "bytes": 720,
+      "rows": 24,
+      "first": "2026-01-15T00:00:00+00:00",
+      "last": "2026-01-15T23:00:00+00:00",
+      "energy_kwh": "14.50"
+    },
+    "data/demo/w7/solar-hourly.quality.json": {
+      "sha256": "41d8703a3d3b414290df0dd71e160dd8de3adeb448c3c07d18bc5bf2da655153",
+      "bytes": 366
+    },
+    "data/raw/uci235.zip": {
+      "optional": true,
+      "sha256": "9f84b46ade8a2d8e1286ec4b2b6c2987a45a755c59f263be3b3b3d10dfbda3ff",
+      "bytes": 132960755
+    },
+    "data/raw/household_power_consumption.txt": {
+      "optional": true,
+      "sha256": "4259c9d7ece5dbee9ab8d53682baac68d791c864f0f64a52b4043cb3b90894b7"
+    },
+    "data/generated/uci_2008.csv": {
+      "optional": true,
+      "sha256": "11bcaaeca48728af3fe5e208a5b26da0ada7b542737f175aea05b3ed665b8cc1",
+      "rows": 526845,
+      "first": "2007-12-31T23:00:00Z",
+      "last": "2008-12-31T22:59:00Z",
+      "energy_kwh": "9413.512833333333333333333333"
+    },
+    "data/generated/synthetic_2008.csv": {
+      "optional": true,
+      "sha256": "14aeda34733644e53a680ac0af462613e78552b8cc085187c240a115be0bc858",
+      "rows": 35136,
+      "first": "2008-01-01T00:00:00Z",
+      "last": "2008-12-31T23:45:00Z",
+      "energy_kwh": "7136.7368225"
+    }
+  }
+}

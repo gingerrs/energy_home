@@ -576,7 +576,8 @@ def save_domain_json(path: Path | str, payload: dict[str, object]) -> Path:
     if not isinstance(payload, dict):
         raise DataImporterError("Очікується словник доменних даних")
     target = Path(path)
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
+                      newline="\n")
     return target
 
 
