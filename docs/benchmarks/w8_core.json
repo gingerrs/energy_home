@@ -1,0 +1,209 @@
+{
+  "environment": {
+    "python": "3.12.16 (main, Oct 26 2026, 14:08:45) [Clang 23.1.3 ]",
+    "numpy": "2.3.5",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "machine": "x86_64",
+    "processor": ""
+  },
+  "seed": 42,
+  "step_minutes": 60,
+  "repeats": 5,
+  "warmups": 1,
+  "arithmetic": "exact Fraction object arrays",
+  "timing": "end-to-end perf_counter, alternating engine order",
+  "cases": [
+    {
+      "years": 1,
+      "rows": 8784,
+      "start": "2024-01-01T00:00:00+00:00",
+      "end_exclusive": "2025-01-01T00:00:00+00:00",
+      "powers_sha256": "ee29a9790d986f53aef8188718a326e31b37cf44f203e43b9ed64490585fe6e9",
+      "results": [
+        {
+          "tariff_id": "single",
+          "energy_kwh": 22000.4924,
+          "total_cost_uah": 55001.23,
+          "exact_totals_equal": true,
+          "absolute_energy_error_kwh": 0.0,
+          "absolute_cost_error_uah": 0.0,
+          "samples_seconds": {
+            "python": [
+              0.078531213000133,
+              0.06761663299994325,
+              0.08623335699985546,
+              0.06671501699975124,
+              0.06550967199973456
+            ],
+            "numpy": [
+              0.07464452200019878,
+              0.06231713699980901,
+              0.06056660100011868,
+              0.07900039400010428,
+              0.05753554799957783
+            ]
+          },
+          "median_seconds": {
+            "python": 0.06761663299994325,
+            "numpy": 0.06231713699980901
+          },
+          "speedup_python_over_numpy": 1.0850407489058826
+        },
+        {
+          "tariff_id": "two_zone",
+          "energy_kwh": 22000.4924,
+          "total_cost_uah": 45906.51,
+          "exact_totals_equal": true,
+          "absolute_energy_error_kwh": 0.0,
+          "absolute_cost_error_uah": 0.0,
+          "samples_seconds": {
+            "python": [
+              0.08556526199981818,
+              0.09460660700005974,
+              0.08976401199970496,
+              0.09031219700000293,
+              0.09438491899982182
+            ],
+            "numpy": [
+              0.08243135299971982,
+              0.0826878409998244,
+              0.09052640999971118,
+              0.08502033200011283,
+              0.08543863099976079
+            ]
+          },
+          "median_seconds": {
+            "python": 0.09031219700000293,
+            "numpy": 0.08502033200011283
+          },
+          "speedup_python_over_numpy": 1.062242346923358
+        },
+        {
+          "tariff_id": "three_zone",
+          "energy_kwh": 22000.4924,
+          "total_cost_uah": 41352.53,
+          "exact_totals_equal": true,
+          "absolute_energy_error_kwh": 0.0,
+          "absolute_cost_error_uah": 0.0,
+          "samples_seconds": {
+            "python": [
+              0.09804011599999285,
+              0.0898945190001541,
+              0.09963780599991878,
+              0.09341584899993904,
+              0.0895307440000579
+            ],
+            "numpy": [
+              0.08004415100003826,
+              0.09984848200019769,
+              0.09451915499994357,
+              0.08375219199979256,
+              0.09056749100000161
+            ]
+          },
+          "median_seconds": {
+            "python": 0.09341584899993904,
+            "numpy": 0.09056749100000161
+          },
+          "speedup_python_over_numpy": 1.0314501149196833
+        }
+      ]
+    },
+    {
+      "years": 3,
+      "rows": 26304,
+      "start": "2024-01-01T00:00:00+00:00",
+      "end_exclusive": "2027-01-01T00:00:00+00:00",
+      "powers_sha256": "caffb064b8b5f277204a9e465b8befe01d439633a9f9eba8415ad7d5c9dc5720",
+      "results": [
+        {
+          "tariff_id": "single",
+          "energy_kwh": 65750.8016,
+          "total_cost_uah": 164377.0,
+          "exact_totals_equal": true,
+          "absolute_energy_error_kwh": 0.0,
+          "absolute_cost_error_uah": 0.0,
+          "samples_seconds": {
+            "python": [
+              0.21074171999998725,
+              0.19863412999984575,
+              0.19348378599988791,
+              0.19348669400005747,
+              0.20132789799981765
+            ],
+            "numpy": [
+              0.19308929299995725,
+              0.1943914489997951,
+              0.22157863800021005,
+              0.24129944200012687,
+              0.19050537700013592
+            ]
+          },
+          "median_seconds": {
+            "python": 0.19863412999984575,
+            "numpy": 0.1943914489997951
+          },
+          "speedup_python_over_numpy": 1.021825450768954
+        },
+        {
+          "tariff_id": "two_zone",
+          "energy_kwh": 65750.8016,
+          "total_cost_uah": 136987.0,
+          "exact_totals_equal": true,
+          "absolute_energy_error_kwh": 0.0,
+          "absolute_cost_error_uah": 0.0,
+          "samples_seconds": {
+            "python": [
+              0.3574293070000749,
+              0.3428302350002923,
+              0.29628152600025714,
+              0.27237506499977826,
+              0.3569869859998107
+            ],
+            "numpy": [
+              0.28122110099957354,
+              0.28882471600036297,
+              0.26868894500012175,
+              0.2776622739997947,
+              0.2784904790000837
+            ]
+          },
+          "median_seconds": {
+            "python": 0.3428302350002923,
+            "numpy": 0.2784904790000837
+          },
+          "speedup_python_over_numpy": 1.2310303613653852
+        },
+        {
+          "tariff_id": "three_zone",
+          "energy_kwh": 65750.8016,
+          "total_cost_uah": 123245.09,
+          "exact_totals_equal": true,
+          "absolute_energy_error_kwh": 0.0,
+          "absolute_cost_error_uah": 0.0,
+          "samples_seconds": {
+            "python": [
+              0.25232766499993886,
+              0.2560117210000499,
+              0.2736105530002533,
+              0.2887367230000564,
+              0.2954223810002077
+            ],
+            "numpy": [
+              0.2839810240002407,
+              0.24860955900021509,
+              0.31058363900001495,
+              0.2891076010000688,
+              0.2778441970003769
+            ]
+          },
+          "median_seconds": {
+            "python": 0.2736105530002533,
+            "numpy": 0.2839810240002407
+          },
+          "speedup_python_over_numpy": 0.9634818170104963
+        }
+      ]
+    }
+  ]
+}
