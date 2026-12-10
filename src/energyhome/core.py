@@ -401,6 +401,8 @@ class DispatchResult:
     net_savings_uah: float
     restoration_cost_uah: float
     cumulative_savings_uah: list[float]
+    baseline_grid_import_kwh: float | None = None
+    baseline_grid_export_kwh: float | None = None
 
 
 def simulate_battery(
@@ -431,7 +433,7 @@ def simulate_battery(
     imports, exports, losses = [], [], []
     cumulative = []
     tot_ld = tot_gen = tot_imp = tot_exp = tot_chg = tot_dis = Fraction()
-    base_cost = sim_cost = Fraction()
+    baseline_import = base_cost = sim_cost = Fraction()
 
     gen_power = generation.power_kw if generation is not None else repeat(0.0, len(load))
     for (ts, p_load), p_gen in zip(load, gen_power, strict=True):
@@ -455,6 +457,7 @@ def simulate_battery(
         tot_ld, tot_gen = tot_ld + ld * step, tot_gen + gen * step
         tot_imp, tot_exp = tot_imp + imp * step, tot_exp + exp * step
         tot_chg, tot_dis = tot_chg + chg * step, tot_dis + dis * step
+        baseline_import += net_ld * step
         base_cost += net_ld * step * rate
         sim_cost += imp * step * rate
         soc_s.append(float(soc))
@@ -483,5 +486,6 @@ def simulate_battery(
     )
     return DispatchResult(
         battery_result, flows, _money(sim_cost), _money(base_cost), net_saved, _money(restore),
-        cumulative,
+        cumulative, baseline_grid_import_kwh=float(baseline_import),
+        baseline_grid_export_kwh=float(baseline_import + tot_gen - tot_ld),
     )
