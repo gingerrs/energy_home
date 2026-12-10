@@ -80,7 +80,9 @@ def file_entry(path: Path) -> dict[str, object]:
     if path.suffix == '.csv':
         rows = [line.split(',', 2) for line in data.decode('utf-8', 'replace').splitlines()[1:]]
         meta = path.with_suffix('.quality.json')
-        step = load_domain_json(meta)['step_minutes'] if meta.exists() else 15
+        step = load_domain_json(meta).get('step_minutes') if meta.exists() else 15
+        if type(step) is not int or step <= 0:
+            raise DataImporterError(f'{meta}: step_minutes має бути додатним цілим числом')
         try:
             energy = str(sum(Decimal(r[1]) for r in rows) * step / 60)
         except (IndexError, ArithmeticError):  # malformed row: report, do not crash
@@ -94,11 +96,21 @@ def verify(manifest: dict, root: Path = Path('.')) -> list[str]:
     """Compare files with the manifest; `optional` files are checked only when present."""
     problems = []
     for name, expected in manifest['files'].items():
-        if not (root / name).exists():
-            problems += [] if expected.get('optional') else [f'{name}: відсутній']
-        elif any(file_entry(root / name).get(key) != value
-                 for key, value in expected.items() if key != 'optional'):
-            problems.append(f'{name}: SHA-256/рядки/діапазон/kWh не збігаються з manifest')
+        path = root / name
+        if expected.get('optional') and not path.exists():
+            continue
+        try:
+            actual = file_entry(path)
+        except FileNotFoundError:
+            problems.append(f'{name}: відсутній')
+            continue
+        except (DataImporterError, OSError) as error:
+            problems.append(f'{name}: {error}')
+            continue
+        mismatches = [key for key, value in expected.items()
+                      if key != 'optional' and actual.get(key) != value]
+        if mismatches:
+            problems.append(f'{name}: не збігаються з manifest поля {", ".join(mismatches)}')
     return problems
 
 
