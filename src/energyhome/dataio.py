@@ -651,9 +651,6 @@ def load_scenario(path: Path | str) -> OptimizationRequest:
             raise DataImporterError("Поле period має містити список [start, end]")
         start, end = (datetime.fromisoformat(x) for x in period)
         step = data["step_minutes"]
-        if (start.utcoffset() is None or end.utcoffset() is None or end <= start
-                or type(step) is not int or step <= 0):
-            raise DataImporterError("Некоректний період або step_minutes у сценарії")
         windows = {device_id: AllowedWindow(**bounds) for device_id, bounds in raw_windows.items()}
         return OptimizationRequest(house, tariff, (start, end), step, windows=windows)
     except (ValidationError, KeyError, ValueError, TypeError) as err:
