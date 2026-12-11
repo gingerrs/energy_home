@@ -244,8 +244,12 @@ def _plot_axes(timestamps: Sequence[datetime], zone: object = timezone.utc) -> t
     instants = [t.astimezone(timezone.utc) for t in timestamps]
     if any(a >= b for a, b in zip(instants, instants[1:])):
         raise ValueError('Plot timestamps must be strictly increasing')
-    ax.xaxis.set_major_locator(AutoDateLocator(minticks=3, maxticks=8))
-    ax.xaxis.set_major_formatter(DateFormatter('%H:%M %z', tz=zone))
+    locator = AutoDateLocator(tz=zone, minticks=3, maxticks=5)
+    offsets = {stamp.astimezone(zone).utcoffset() for stamp in instants}
+    dates = '%d.%m\n' if instants and instants[-1] - instants[0] >= timedelta(days=1) else ''
+    offsets_label = '\n%z' if len(offsets) > 1 else ''
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(DateFormatter(f'{dates}%H:%M{offsets_label}', tz=zone))
     ax.set_xlabel(f'Час ({zone})')
     ax.set_ylabel('Потужність (kW)')
     ax.grid(True, axis='y', linestyle='--', alpha=0.5)
