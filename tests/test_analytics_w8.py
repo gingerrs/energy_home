@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import subprocess
-import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -135,7 +133,8 @@ class TestAnalyticsW8(unittest.TestCase):
                 root / "hist.png",
                 root / "savings.png",
             ]
-            plot_daily_profile(timestamps, powers, self.tariff, output_path=paths[0], step_minutes=60)
+            plot_daily_profile(timestamps, powers, self.tariff, output_path=paths[0],
+                               step_minutes=60)
             plot_device_stack(
                 timestamps, total_power_kw=powers, output_path=paths[1], step_minutes=60
             )
@@ -146,3 +145,41 @@ class TestAnalyticsW8(unittest.TestCase):
             for path in paths:
                 self.assertTrue(path.exists())
                 self.assertGreater(path.stat().st_size, 0)
+    def test_battery_losses_exclude_energy_stored_at_end(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        from energyhome.cli import load_tariffs
+        from energyhome.dataio import SourceConfig, load_demo_profile
+
+        load = load_demo_profile(root / 'data/demo/w7/historical-hourly.csv',
+                                 SourceConfig(step_minutes=60))
+        battery = BatterySpec(6.0, 2.0, 2.0, 2.0, 0.95, 0.95)
+        result = simulate_battery(load, load_tariffs(root / 'config/tariffs.json')['two_zone'],
+                                  battery, DispatchPolicy(2.2, 2.5))
+        loss = sum(result.battery.loss_kwh)
+        stored = result.battery.soc_kwh[-1] - result.battery.soc_kwh[0]
+        self.assertAlmostEqual(loss, 5.121052631578947)
+        self.assertAlmostEqual(stored, 3.7)
+        self.assertAlmostEqual(result.flows.battery_charge_kwh
+                               - result.flows.battery_discharge_kwh, loss + stored)
+        self.assertEqual(result.net_savings_uah, 45.97)
+
+    def test_w8c_solar_control_matches_final_costs_and_flows(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        from energyhome.cli import load_tariffs
+        from energyhome.dataio import SourceConfig, load_demo_profile, load_domain_json
+        from energyhome.domain import House
+
+        history = load_demo_profile(root / 'data/demo/w7/historical-hourly.csv',
+                                    SourceConfig(step_minutes=60))
+        solar = load_demo_profile(root / 'data/demo/w7/solar-hourly.csv',
+                                  SourceConfig(step_minutes=60, power_column='generation_kw'))
+        load = LoadProfile(history.timestamps[:len(solar)], history.power_kw[:len(solar)], 60)
+        house = House.from_dict(load_domain_json(root / 'config/house_battery.json'))
+        result = simulate_battery(load, load_tariffs(root / 'config/tariffs.json')['two_zone'],
+                                  house.battery, DispatchPolicy(1.25, 2.50), solar)
+        self.assertEqual((result.baseline_cost_uah, result.cost_uah, result.net_savings_uah),
+                         (34.46, 29.78, 4.67))
+        self.assertAlmostEqual(sum(result.battery.loss_kwh), 1.713157894736842)
+        table = battery_scenario_summary(result)
+        self.assertAlmostEqual(table.loc['no_battery', 'grid_import_kwh'], 16.964089, places=5)
+        self.assertAlmostEqual(table.loc['battery', 'grid_import_kwh'], 22.227246, places=5)
