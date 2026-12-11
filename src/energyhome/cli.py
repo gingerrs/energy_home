@@ -5,14 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .domain import (
-    EnergyError, EnergyMeter, House, OptimizationRequest, OptimizationResult,
-    ScheduleConflictError, ScheduledRun, Tariff, TariffError, ValidationError, tariff_from_config,
+    EnergyError, EnergyMeter, House, LoadProfile, MeterReading, OptimizationRequest,
+    OptimizationResult, ScheduleConflictError, ScheduledRun, Tariff, TariffError, ValidationError,
+    tariff_from_config,
 )
 from .infra import cache_profile, configure_logging, log_call, timed
 
@@ -125,24 +126,33 @@ def _source_step(path: Path) -> int:
     return step
 
 
-@timed
-@log_call
-def _render_report(input_path: Path, tariff_id: str, tariffs: dict[str, Tariff],
-                   date_from: str | None, date_to: str | None) -> str:
-    from .analytics import build_annual_report
+def read_meter_period(path: Path, date_from: str | None = None, date_to: str | None = None,
+                      *, power_column: str = 'power_kw') -> tuple[int, Iterator[MeterReading]]:
+    """Read observed intervals in the same half-open period as the report."""
     from .dataio import SourceConfig, iter_meter_csv
 
     begin, end = _parse_datetime(date_from), _parse_datetime(date_to)
     if begin is not None and end is not None and begin >= end:
         raise EnergyError('Invalid period: --from must precede --to')
+    step = _source_step(path)
+    readings = iter_meter_csv(path, SourceConfig(step_minutes=step, power_column=power_column),
+                              allow_gaps=True)
+    return step, (r for r in readings if (begin is None or r.timestamp >= begin)
+                  and (end is None or r.timestamp < end))
+
+
+@timed
+@log_call
+def _render_report(input_path: Path, tariff_id: str, tariffs: dict[str, Tariff],
+                   date_from: str | None, date_to: str | None) -> str:
+    from .analytics import build_annual_report
+
+    step, readings = read_meter_period(input_path, date_from, date_to)
     if tariff_id not in tariffs:
         raise TariffError(f'Unknown tariff configuration: {tariff_id}')
     other_id = 'two_zone' if tariff_id == 'single' else 'single'
-    step = _source_step(input_path)
-    readings = iter_meter_csv(input_path, SourceConfig(step_minutes=step), allow_gaps=True)
     try:
-        return build_annual_report(readings, tariffs[tariff_id], tariffs.get(other_id),
-                                   step, begin, end)
+        return build_annual_report(readings, tariffs[tariff_id], tariffs.get(other_id), step)
     except OverflowError as error:
         raise EnergyError('Input values or intervals exceed the supported numeric range') from error
 
@@ -171,18 +181,32 @@ def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
                       optimizers: Mapping[str, Callable[..., OptimizationResult]] | None = None,
                       ) -> str:
     """Optimize one scenario with core and render the old and new schedules with savings."""
-    from . import core, dataio
+    from .dataio import load_scenario
+
+    request = with_power_limit((load or load_scenario)(path), limit_kw)
+    return optimization_report(request, method, optimizers=optimizers)[0]
+
+
+def with_power_limit(request: OptimizationRequest, limit_kw: float | None) -> OptimizationRequest:
+    """Apply a meter limit while retaining the rest of the selected house."""
+    if limit_kw is None:
+        return request
+    old = request.house
+    meter = EnergyMeter(old.meter.meter_id, limit_kw)
+    return replace(request, house=House(old.house_id, meter, old.devices,
+                                        synthetic=old.synthetic, battery=old.battery,
+                                        solar=old.solar))
+
+
+def optimization_report(
+    request: OptimizationRequest, method: str, *,
+    optimizers: Mapping[str, Callable[..., OptimizationResult]] | None = None,
+) -> tuple[str, LoadProfile, LoadProfile]:
+    """Render both schedules and retain their profiles for the desktop chart."""
+    from . import core
     from .analytics import compare_schedule_summary
 
-    load = load or dataio.load_scenario
     optimizer = (optimizers or {}).get(method) or getattr(core, OPTIMIZERS[method])
-    request = load(path)
-    if limit_kw is not None:
-        old = request.house
-        meter = EnergyMeter(old.meter.meter_id, limit_kw)
-        request = replace(request, house=House(
-            old.house_id, meter, old.devices, synthetic=old.synthetic,
-        ))
     result = optimizer(request)
     baseline = (result.baseline_schedule if result.baseline_schedule is not None
                 else core.baseline_schedule(request))
@@ -194,17 +218,15 @@ def optimize_scenario(path: Path, method: str, limit_kw: float | None = None, *,
         lines.append(f'{title}:')
         lines += [f'  {r.device_id}: {r.start.isoformat()} ({r.duration} хв)' for r in runs]
     s = result.savings
-    summary = compare_schedule_summary(
-        core.schedule_profile(request, baseline),
-        core.schedule_profile(request, result.schedule),
-        s,
-    )
+    before_profile = core.schedule_profile(request, baseline)
+    after_profile = core.schedule_profile(request, result.schedule)
+    summary = compare_schedule_summary(before_profile, after_profile, s)
     before, after = summary.loc['before'], summary.loc['after']
     lines += [f'Вартість: {s.baseline_cost_uah:.2f} → {s.optimized_cost_uah:.2f} UAH',
               f'Енергія: {before.energy_kwh:.4f} → {after.energy_kwh:.4f} kWh',
               f'Пік: {before.peak_kw:g} → {after.peak_kw:g} kW',
               f'Економія: {s.savings_uah:.2f} UAH ({s.savings_percent:.1f}%)']
-    return '\n'.join(lines)
+    return '\n'.join(lines), before_profile, after_profile
 
 
 def command_optimize(args: argparse.Namespace) -> int:

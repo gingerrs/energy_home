@@ -5,14 +5,14 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
-from itertools import accumulate, product, repeat
+from itertools import accumulate, islice, product, repeat
 from math import floor, isfinite, prod
 from typing import TYPE_CHECKING
 
 from energyhome.domain import (
-    BatterySpec, CyclicDevice, EnergyError, EnergyFlows, LoadProfile, OptimizationRequest,
-    OptimizationResult, SavingsResult, Schedule, ScheduleConflictError, ScheduledRun, Tariff,
-    ValidationError,
+    BatterySpec, CyclicDevice, EnergyError, EnergyFlows, LoadProfile, MeterReading,
+    OptimizationRequest, OptimizationResult, SavingsResult, Schedule, ScheduleConflictError,
+    ScheduledRun, Tariff, ValidationError,
 )
 
 if TYPE_CHECKING:
@@ -355,6 +355,28 @@ def compare_tariffs(profile: LoadProfile | None,
     return results
 
 
+def compare_meter_tariffs(
+    readings: Iterable[MeterReading], step_minutes: int, tariffs: Iterable[Tariff],
+) -> dict[str, CostBreakdown]:
+    """Compare tariffs over the same validated readings, including profiles with gaps."""
+    if type(step_minutes) is not int or step_minutes <= 0:
+        raise ValidationError('Step must be a positive integer')
+    plans = tuple(tariffs)
+    totals = compare_tariffs(None, plans)
+    points = ((reading.timestamp, reading.power_kw) for reading in readings)
+    step = Fraction(step_minutes, 60)
+    chunk = list(islice(points, 2048))
+    if not chunk:
+        raise EnergyError('No data in the selected period')
+    while chunk:
+        for tariff in plans:
+            tariff_id = tariff.tariff_id
+            cost = _cost_for_intervals(chunk, tariff, step)
+            totals[tariff_id] = merge_cost_breakdowns((totals[tariff_id], cost))
+        chunk = list(islice(points, 2048))
+    return totals
+
+
 def merge_cost_breakdowns(parts: Iterable[CostBreakdown]) -> CostBreakdown:
     """Reduce exact totals of matching tariff snapshots in one pass, ignoring empty parts."""
     energy, costs, tariff_config = {}, {}, None
@@ -451,16 +473,26 @@ class DispatchResult:
     cumulative_savings_uah: list[float]
     baseline_grid_import_kwh: float | None = None
     baseline_grid_export_kwh: float | None = None
+    export_revenue_uah: float = 0.0
+    baseline_export_revenue_uah: float = 0.0
+    net_bill_uah: float | None = None
 
 
 def simulate_battery(
     load: LoadProfile,
     tariff: Tariff,
-    battery: BatterySpec,
-    policy: DispatchPolicy,
+    battery: BatterySpec | None,
+    policy: DispatchPolicy | None,
     generation: LoadProfile | None = None,
+    *,
+    export_rate_uah_per_kwh: float = 0.0,
 ) -> DispatchResult:
-    """Simulate battery charge/discharge under a deterministic tariff policy."""
+    """Simulate metered import and export with optional battery dispatch and sale."""
+    if (battery is None) != (policy is None):
+        raise ValidationError('Battery and dispatch policy must be supplied together')
+    if (type(export_rate_uah_per_kwh) not in (int, float)
+            or not 0 <= export_rate_uah_per_kwh < float('inf')):
+        raise ValidationError('Export rate must be finite and nonnegative')
     if generation is not None and (
         generation.resolution_minutes != load.resolution_minutes
         or generation.timestamps != load.timestamps
@@ -468,13 +500,17 @@ def simulate_battery(
         raise ValidationError('Generation profile must match load grid')
 
     step = Fraction(load.resolution_minutes, 60)
-    cap, initial_soc = Fraction(str(battery.capacity_kwh)), Fraction(str(battery.initial_soc_kwh))
+    cap = Fraction(str(battery.capacity_kwh)) if battery else Fraction()
+    initial_soc = Fraction(str(battery.initial_soc_kwh)) if battery else Fraction()
     soc = initial_soc
-    eta_c, eta_d = Fraction(str(battery.eta_charge)), Fraction(str(battery.eta_discharge))
-    max_c, max_d = Fraction(str(battery.charge_kw)), Fraction(str(battery.discharge_kw))
+    eta_c = Fraction(str(battery.eta_charge)) if battery else Fraction(1)
+    eta_d = Fraction(str(battery.eta_discharge)) if battery else Fraction(1)
+    max_c = Fraction(str(battery.charge_kw)) if battery else Fraction()
+    max_d = Fraction(str(battery.discharge_kw)) if battery else Fraction()
 
-    charge_rate = Fraction(str(policy.charge_below_rate))
-    discharge_rate = Fraction(str(policy.discharge_above_rate))
+    charge_rate = Fraction(str(policy.charge_below_rate)) if policy else Fraction()
+    discharge_rate = Fraction(str(policy.discharge_above_rate)) if policy else Fraction()
+    sale_rate = Fraction(str(export_rate_uah_per_kwh))
     cheapest_rate = None
     soc_s = [float(soc)]
     chg_s, dis_s = [], []
@@ -482,6 +518,7 @@ def simulate_battery(
     cumulative = []
     tot_ld = tot_gen = tot_imp = tot_exp = tot_chg = tot_dis = Fraction()
     baseline_import = base_cost = sim_cost = Fraction()
+    baseline_export = Fraction()
 
     gen_power = generation.power_kw if generation is not None else repeat(0.0, len(load))
     for (ts, p_load), p_gen in zip(load, gen_power, strict=True):
@@ -506,6 +543,7 @@ def simulate_battery(
         tot_imp, tot_exp = tot_imp + imp * step, tot_exp + exp * step
         tot_chg, tot_dis = tot_chg + chg * step, tot_dis + dis * step
         baseline_import += net_ld * step
+        baseline_export += max(Fraction(), gen - ld) * step
         base_cost += net_ld * step * rate
         sim_cost += imp * step * rate
         soc_s.append(float(soc))
@@ -514,7 +552,7 @@ def simulate_battery(
         imports.append(float(imp * step))
         exports.append(float(exp * step))
         losses.append(float((chg - dis) * step - (soc - previous_soc)))
-        cumulative.append(_money(base_cost - sim_cost))
+        cumulative.append(_money(base_cost - sim_cost + (tot_exp - baseline_export) * sale_rate))
 
     flows = EnergyFlows(
         load_kwh=float(tot_ld),
@@ -526,7 +564,9 @@ def simulate_battery(
     )
     deficit = max(Fraction(), initial_soc - soc)
     restore = deficit / eta_c * (cheapest_rate or Fraction())
-    net_saved = _money(base_cost - sim_cost - restore)
+    revenue, baseline_revenue = tot_exp * sale_rate, baseline_export * sale_rate
+    net_bill = sim_cost - revenue
+    net_saved = _money(base_cost - baseline_revenue - net_bill - restore)
     if cumulative:
         cumulative[-1] = net_saved
     battery_result = BatteryResult(
@@ -535,5 +575,8 @@ def simulate_battery(
     return DispatchResult(
         battery_result, flows, _money(sim_cost), _money(base_cost), net_saved, _money(restore),
         cumulative, baseline_grid_import_kwh=float(baseline_import),
-        baseline_grid_export_kwh=float(baseline_import + tot_gen - tot_ld),
+        baseline_grid_export_kwh=float(baseline_export),
+        export_revenue_uah=_money(revenue),
+        baseline_export_revenue_uah=_money(baseline_revenue),
+        net_bill_uah=_money(net_bill),
     )
