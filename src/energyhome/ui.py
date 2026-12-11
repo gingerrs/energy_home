@@ -71,7 +71,7 @@ def _run_view(results: SimpleQueue[ViewResult], status: str, action: Callable[[]
 
 def launch_app() -> None:
     """Open the report window on the main thread."""
-    from tkinter import StringVar, TclError, Tk, filedialog, scrolledtext, ttk
+    from tkinter import PanedWindow, StringVar, TclError, Text, Tk, filedialog, ttk
 
     from .ui_dialogs import ask_solar_settings, edit_scenario
 
@@ -81,8 +81,46 @@ def launch_app() -> None:
         raise EnergyError(f'Cannot open the GUI: {error}') from error
 
     root.title('EnergyHome — звіт про споживання')
-    root.columnconfigure(1, weight=1)
-    root.rowconfigure(5, weight=1)
+    root.minsize(760, 500)
+    root.geometry(f'{min(1100, root.winfo_screenwidth() - 40)}x'
+                  f'{min(740, root.winfo_screenheight() - 80)}')
+    root.columnconfigure(0, weight=1)
+    root.rowconfigure(2, weight=1)
+
+    inputs = ttk.Frame(root, padding=(12, 8, 12, 0))
+    inputs.grid(row=0, column=0, sticky='ew')
+    measurements = ttk.LabelFrame(inputs, text='Вимірювання', padding=8)
+    schedule = ttk.LabelFrame(inputs, text='Оптимізація', padding=8)
+    for column, section in enumerate((measurements, schedule)):
+        inputs.columnconfigure(column, weight=1, uniform='inputs')
+        section.grid(row=0, column=column, sticky='nsew',
+                     padx=(0, 6) if column == 0 else (6, 0))
+        section.columnconfigure(1, weight=1)
+
+    actions = ttk.Frame(root, padding=(9, 8))
+    actions.grid(row=1, column=0, sticky='ew')
+
+    results_panel = ttk.Frame(root, padding=(12, 0, 12, 12))
+    results_panel.grid(row=2, column=0, sticky='nsew')
+
+    split = PanedWindow(results_panel, orient='horizontal', sashwidth=9, showhandle=True,
+                        opaqueresize=False, borderwidth=0, background=root.cget('background'))
+    split.pack(fill='both', expand=True)
+    report_width = 285
+    report_panel = ttk.Frame(split)
+    split.add(report_panel, width=report_width, minsize=200, stretch='always')
+    report_panel.rowconfigure(0, weight=1)
+    report_panel.columnconfigure(0, weight=1)
+    output = Text(report_panel, wrap='word', state='disabled', width=30, height=8)
+    output.grid(row=0, column=0, sticky='nsew')
+    scrollbar = ttk.Scrollbar(report_panel, orient='vertical', command=output.yview)
+    scrollbar.grid(row=0, column=1, sticky='ns')
+    output.configure(yscrollcommand=scrollbar.set)
+
+    chart_panel = ttk.Frame(split)
+    chart_panel.rowconfigure(0, weight=1)
+    chart_panel.columnconfigure(0, weight=1)
+    chart_panel.grid_propagate(False)
     csv_path, config, start, end = (StringVar(root) for _ in range(4))
 
     def browse(field: StringVar, extension: str) -> None:
@@ -90,42 +128,61 @@ def launch_app() -> None:
         if selected:
             field.set(selected)
 
-    fields = [('Вимірювання (CSV)', csv_path, '.csv'), ('Конфіг тарифів', config, '.json'),
-              ('Від (ISO, включно)', start, ''), ('До (ISO, невключно)', end, '')]
-    for row, (label, field, extension) in enumerate(fields):
-        ttk.Label(root, text=label).grid(row=row, column=0, sticky='w', padx=8)
-        ttk.Entry(root, textvariable=field, state='readonly' if field is config else 'normal').grid(
-            row=row, column=1, sticky='ew', pady=3)
+    fields = [('Файл CSV', csv_path, '.csv', 2), ('Конфіг тарифів', config, '.json', 1),
+              ('Від (ISO)', start, '', 3), ('До (ISO, невкл.)', end, '', 3)]
+    for row, (label, field, extension, span) in enumerate(fields):
+        ttk.Label(measurements, text=label).grid(row=row, column=0, sticky='w', padx=(0, 8))
+        ttk.Entry(measurements, textvariable=field, width=15,
+                  state='readonly' if field is config else 'normal').grid(
+                      row=row, column=1, columnspan=span, sticky='ew', pady=3)
         if extension:
-            ttk.Button(root, text='Огляд…', command=lambda f=field, e=extension: browse(f, e)).grid(
-                row=row, column=2, padx=8)
-    ttk.Button(root, text='Типовий', command=lambda: config.set('')).grid(row=1, column=3)
-    ttk.Label(root, text='Тариф звіту й імпорту').grid(row=4, column=0, sticky='w', padx=8)
-    tariff = ttk.Combobox(root, state='readonly')
-    tariff.grid(row=4, column=1, sticky='w')
-    output = scrolledtext.ScrolledText(root, wrap='word', state='disabled', width=78, height=23)
-    output.grid(row=5, columnspan=4, sticky='nsew', padx=8, pady=8)
+            ttk.Button(measurements, text='Огляд…',
+                       command=lambda f=field, e=extension: browse(f, e)).grid(
+                           row=row, column=3, sticky='ew', padx=(6, 0), pady=3)
+    ttk.Button(measurements, text='Типовий', command=lambda: config.set('')).grid(
+        row=1, column=2, sticky='ew', padx=(6, 0), pady=3)
+    ttk.Label(measurements, text='Тариф').grid(
+        row=4, column=0, sticky='w', padx=(0, 8))
+    tariff = ttk.Combobox(measurements, state='readonly', width=12)
+    tariff.grid(row=4, column=1, columnspan=2, sticky='ew', pady=3)
     results: SimpleQueue[ViewResult] = SimpleQueue()
     canvas = None
 
-    def show(message: str, text: str, view: BonusReport | None = None) -> None:
+    def clear_canvas() -> None:
         nonlocal canvas
+        if canvas is not None:
+            canvas.figure.set_canvas(None)
+            widget = canvas.get_tk_widget()
+            if widget.winfo_exists():
+                widget.destroy()
+            canvas = None
+
+    def window_destroyed(event) -> None:
+        if event.widget is root:
+            clear_canvas()
+
+    def show(message: str, text: str, view: BonusReport | None = None) -> None:
+        nonlocal canvas, report_width
         output.configure(state='normal')
         output.replace('1.0', 'end', f'{message}\n\n{text}')
         output.configure(state='disabled')
+        clear_canvas()
+        chart_visible = len(split.panes()) == 2
         if view is None or view.figure is None:
-            if canvas is not None:
-                canvas.get_tk_widget().grid_remove()
+            if chart_visible:
+                report_width = report_panel.winfo_width()
+                split.forget(chart_panel)
+                split.paneconfigure(report_panel, stretch='always')
             return
-        if canvas is None:
-            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-            canvas = FigureCanvasTkAgg(view.figure, master=root)
-        else:
-            canvas.figure = view.figure
-            view.figure.set_canvas(canvas)
-        canvas.get_tk_widget().grid(row=5, column=4, sticky='nsew', padx=8, pady=8)
-        canvas.draw()
+        if not chart_visible:
+            split.paneconfigure(report_panel, width=report_width, stretch='never')
+            split.add(chart_panel, minsize=280, stretch='always')
+        view.figure.set_layout_engine('constrained')
+        canvas = FigureCanvasTkAgg(view.figure, master=chart_panel)
+        canvas.get_tk_widget().grid(row=0, column=0, sticky='nsew')
+        canvas.draw_idle()
 
     def refresh_tariffs(*_args: str) -> None:
         show('Виберіть файл і тариф', '')
@@ -165,16 +222,18 @@ def launch_app() -> None:
         Thread(target=_run_view, args=(results, status, action), daemon=True).start()
         root.after(50, show_result)
 
-    submit = ttk.Button(root, text='Показати звіт', command=start_report)
-    submit.grid(row=4, column=2, columnspan=2, pady=4)
+    ttk.Button(measurements, text='Показати звіт', command=start_report).grid(
+        row=4, column=3, sticky='ew', padx=(6, 0), pady=3)
     scenario, limit = StringVar(root), StringVar(root)
-    for row, (label, field) in enumerate((('Сценарій (JSON)', scenario),
-                                          ('Ліміт будинку, kW', limit)), start=6):
-        ttk.Label(root, text=label).grid(row=row, column=0, sticky='w', padx=8)
-        ttk.Entry(root, textvariable=field).grid(row=row, column=1, sticky='ew', pady=3)
-    ttk.Button(root, text='Огляд…', command=lambda: browse(scenario, '.json')).grid(row=6, column=2)
-    method = ttk.Combobox(root, state='readonly', values=tuple(OPTIMIZERS), width=8)
-    method.grid(row=7, column=2)
+    for row, (label, field) in enumerate((('Сценарій JSON', scenario), ('Ліміт, кВт', limit))):
+        ttk.Label(schedule, text=label).grid(row=row, column=0, sticky='w', padx=(0, 8))
+        ttk.Entry(schedule, textvariable=field, width=15).grid(
+            row=row, column=1, columnspan=2 if row == 0 else 3, sticky='ew', pady=3)
+    ttk.Button(schedule, text='Огляд…', command=lambda: browse(scenario, '.json')).grid(
+        row=0, column=3, sticky='ew', padx=(6, 0), pady=3)
+    ttk.Label(schedule, text='Метод').grid(row=2, column=0, sticky='w', padx=(0, 8))
+    method = ttk.Combobox(schedule, state='readonly', values=tuple(OPTIMIZERS), width=8)
+    method.grid(row=2, column=1, columnspan=3, sticky='ew', pady=3)
     method.set('greedy')
 
     edited: tuple[str, OptimizationRequest] | None = None
@@ -292,23 +351,31 @@ def launch_app() -> None:
             end.set(solar_settings.date_to or '')
             tariff.set(solar_settings.import_tariff)
 
-    ttk.Button(root, text='Оптимізувати', command=start_optimization).grid(
-        row=7, column=3, padx=8, pady=4)
-    ttk.Button(root, text='Відкрити демо', command=open_demo).grid(row=6, column=3, padx=8)
-    ttk.Button(root, text='Прилади й тариф', command=scenario_settings).grid(
-        row=8, column=1, sticky='w', padx=8)
-    ttk.Button(root, text='Зберегти сценарій', command=save_selected_scenario).grid(
-        row=8, column=2, columnspan=2)
-    ttk.Button(root, text='Порівняти тарифи',
-               command=lambda: start_bonus('Порівняння тарифів', tariff_report)).grid(
-                   row=9, column=0, padx=8, pady=6)
-    ttk.Button(root, text='Сонячна енергія', command=start_solar).grid(row=9, column=1)
-    ttk.Button(root, text='Прогноз на добу',
-               command=lambda: start_bonus('Прогноз на добу', forecast_report)).grid(
-                   row=9, column=2, columnspan=2)
-    controls = [widget for widget in root.winfo_children()
+    ttk.Button(schedule, text='Оптимізувати', command=start_optimization).grid(
+        row=4, column=0, columnspan=4, sticky='ew', pady=3)
+    scenario_actions = ttk.Frame(schedule)
+    scenario_actions.grid(row=3, column=0, columnspan=4, sticky='ew', pady=3)
+    for column in (0, 1):
+        scenario_actions.columnconfigure(column, weight=1, uniform='scenario_actions')
+    ttk.Button(scenario_actions, text='Прилади й тариф', command=scenario_settings).grid(
+        row=0, column=0, sticky='ew', padx=(0, 3))
+    ttk.Button(scenario_actions, text='Зберегти сценарій', command=save_selected_scenario).grid(
+        row=0, column=1, sticky='ew', padx=(3, 0))
+    shortcuts = (
+        ('Відкрити демо', open_demo),
+        ('Порівняти тарифи', lambda: start_bonus('Порівняння тарифів', tariff_report)),
+        ('Сонячна енергія', start_solar),
+        ('Прогноз на добу', lambda: start_bonus('Прогноз на добу', forecast_report)),
+    )
+    for column, (label, action) in enumerate(shortcuts):
+        actions.columnconfigure(column, weight=1, uniform='shortcuts')
+        ttk.Button(actions, text=label, command=action).grid(
+            row=0, column=column, sticky='ew', padx=3)
+    controls = [widget for panel in (measurements, schedule, scenario_actions, actions)
+                for widget in panel.winfo_children()
                 if isinstance(widget, (ttk.Entry, ttk.Combobox, ttk.Button))]
     config.trace_add('write', refresh_tariffs)
     scenario.trace_add('write', reset_scenario)
+    root.bind('<Destroy>', window_destroyed, add='+')
     refresh_tariffs()
     root.mainloop()
