@@ -20,8 +20,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from energyhome.domain import (
     AllowedWindow, CyclicDevice, EnergyError, FixedDevice, House, LoadProfile, MeterDataError,
-    MeterReading, OptimizationRequest, OptimizationResult, Schedule, ThermostaticDevice,
-    ValidationError, tariffs_from_dict,
+    MeterReading, OptimizationRequest, OptimizationResult, Schedule, TariffRegistry,
+    ThermostaticDevice, ValidationError, tariffs_from_dict, tariffs_to_dict,
 )
 
 
@@ -631,13 +631,77 @@ def _atomic_write_json(path: Path | str, payload: dict[str, object]) -> Path:
     return target
 
 
-def load_scenario(path: Path | str) -> OptimizationRequest:
-    """Читає JSON-сценарій і дозволені вікна запуску за schema_version=1."""
+@dataclass(frozen=True)
+class SolarScenario:
+    """Input files, period and rates for a saved solar analysis."""
+
+    meter_csv: Path
+    generation_csv: Path
+    import_tariff: str
+    sale_rate: float
+    tariff_config: Path | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+    battery_house: Path | None = None
+    charge_rate: float = 1.25
+    discharge_rate: float = 2.50
+
+    def __post_init__(self) -> None:
+        rates = (self.sale_rate, self.charge_rate, self.discharge_rate)
+        if any(type(rate) not in (int, float) or not 0 <= rate < float('inf') for rate in rates):
+            raise ValidationError('Solar rates must be finite and nonnegative')
+        if self.battery_house is not None and self.charge_rate >= self.discharge_rate:
+            raise ValidationError('Battery charge rate must be lower than discharge rate')
+        values = (self.import_tariff, self.date_from, self.date_to)
+        if not self.import_tariff or any(value is not None and not isinstance(value, str)
+                                         for value in values):
+            raise ValidationError('Invalid solar tariff or period')
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object], directory: Path) -> 'SolarScenario':
+        """Resolve linked input files against the location of the saved scenario."""
+        if not isinstance(data, dict):
+            raise ValidationError('Solar settings must be an object')
+        values = dict(data)
+        for key in ('meter_csv', 'generation_csv', 'tariff_config', 'battery_house'):
+            value = values.get(key)
+            if value is None and key in ('tariff_config', 'battery_house'):
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValidationError(f'Invalid solar file path: {key}')
+            values[key] = (directory / value).resolve()
+        return cls(**values)
+
+    def to_dict(self, directory: Path) -> dict[str, object]:
+        """Save portable relative file paths when the paths share a drive."""
+        values = dict(vars(self))
+        for key in ('meter_csv', 'generation_csv', 'tariff_config', 'battery_house'):
+            value = values[key]
+            if value is not None:
+                try:
+                    values[key] = Path(os.path.relpath(value, directory)).as_posix()
+                except ValueError:
+                    values[key] = str(value.resolve())
+        return values
+
+
+@dataclass(frozen=True)
+class ScenarioDocument:
+    """Optimization request, original tariff registry and optional solar analysis."""
+
+    request: OptimizationRequest
+    tariffs: TariffRegistry
+    description: object = None
+    solar: SolarScenario | None = None
+
+
+def load_scenario_document(path: Path | str) -> ScenarioDocument:
+    """Read a v1 scenario and retain its tariff metadata and linked solar inputs."""
     data = load_domain_json(path)
     req = {"schema_version", "house", "tariff_id", "tariffs", "period", "step_minutes"}
     version = data.get("schema_version")
     if (type(version) is not int or version != 1 or not req.issubset(data.keys())
-            or not set(data.keys()).issubset(req | {"windows", "description"})):
+            or not set(data.keys()).issubset(req | {"windows", "description", "solar_analysis"})):
         raise DataImporterError("Некоректна версія схеми або набір полів сценарію")
     raw_windows = data.get("windows", {})
     if not isinstance(raw_windows, dict):
@@ -652,9 +716,17 @@ def load_scenario(path: Path | str) -> OptimizationRequest:
         start, end = (datetime.fromisoformat(x) for x in period)
         step = data["step_minutes"]
         windows = {device_id: AllowedWindow(**bounds) for device_id, bounds in raw_windows.items()}
-        return OptimizationRequest(house, tariff, (start, end), step, windows=windows)
+        request = OptimizationRequest(house, tariff, (start, end), step, windows=windows)
+        solar = (SolarScenario.from_dict(data["solar_analysis"], Path(path).resolve().parent)
+                 if "solar_analysis" in data else None)
+        return ScenarioDocument(request, tariffs, data.get("description"), solar)
     except (ValidationError, KeyError, ValueError, TypeError) as err:
         raise DataImporterError(f"Помилка валідації сценарію: {err}") from err
+
+
+def load_scenario(path: Path | str) -> OptimizationRequest:
+    """Read the optimization request from a v1 scenario."""
+    return load_scenario_document(path).request
 
 
 def save_schedule(
@@ -664,6 +736,31 @@ def save_schedule(
     """Атомарно зберігає розклад у JSON із зазначенням одиниць і часової зони."""
     payload = schedule.to_dict(device_ids=device_ids)
     payload["units"] = {"duration": "minutes", "timezone": timezone_name}
+    return _atomic_write_json(path, payload)
+
+
+def save_scenario(path: Path | str, request: OptimizationRequest | ScenarioDocument) -> Path:
+    """Save a v1 scenario and preserve any registry, description and solar inputs."""
+    document = request if isinstance(request, ScenarioDocument) else None
+    if document is not None:
+        request = document.request
+    tariff_id = request.tariff.tariff_id
+    tariffs = (TariffRegistry(dict(document.tariffs) | {tariff_id: request.tariff},
+                             synthetic=document.tariffs.synthetic, schema=document.tariffs.schema)
+               if document else {tariff_id: request.tariff})
+    payload = {
+        "schema_version": 1, "house": request.house.to_dict(), "tariff_id": tariff_id,
+        "tariffs": tariffs_to_dict(tariffs),
+        "period": [boundary.isoformat() for boundary in request.period],
+        "step_minutes": request.step_minutes,
+        "windows": {key: {"earliest_minute": window.earliest_minute,
+                          "latest_minute": window.latest_minute}
+                    for key, window in request.windows.items()},
+    }
+    if document and document.description is not None:
+        payload["description"] = document.description
+    if document and document.solar is not None:
+        payload["solar_analysis"] = document.solar.to_dict(Path(path).resolve().parent)
     return _atomic_write_json(path, payload)
 
 

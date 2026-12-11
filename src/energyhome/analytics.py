@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -9,6 +10,7 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import groupby
 from math import isclose, isfinite
+from statistics import mean
 from pathlib import Path
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -318,6 +320,83 @@ def plot_device_stack(timestamps: Sequence[datetime],
     return fig
 
 
+def plot_optimized_profile(before: LoadProfile, after: LoadProfile, tariff: Tariff) -> Figure:
+    """Overlay the two schedules and shade tariff zones at interval boundaries."""
+    if (before.timestamps != after.timestamps
+            or before.resolution_minutes != after.resolution_minutes):
+        raise ValueError('Schedule profiles must use the same grid')
+    fig = plot_daily_profile(after.timestamps, after.power_kw, tariff,
+                             step_minutes=after.resolution_minutes)
+    ax = fig.axes[0]
+    if after:
+        step = timedelta(minutes=after.resolution_minutes)
+        ax.lines[0].set_label('Після оптимізації')
+        timeline = [*after.timestamps, after.timestamps[-1] + step]
+        ax.lines[0].set_data(timeline, [*after.power_kw, after.power_kw[-1]])
+        ax.lines[0].set_drawstyle('steps-post')
+        ax.step(timeline, [*before.power_kw, before.power_kw[-1]], where='post',
+                linestyle='--', label='До оптимізації')
+        colors = {}
+        for zone, points in groupby(after.timestamps, tariff.zone_at):
+            stamps = list(points)
+            first = zone not in colors
+            color = colors.setdefault(zone, f'C{len(colors) + 2}')
+            ax.axvspan(stamps[0], stamps[-1] + step, color=color, alpha=0.12,
+                       label=zone if first else None)
+        ax.legend(loc='best')
+    fig.set_size_inches(6, 3.4)
+    ax.set_title('Навантаження до й після оптимізації')
+    return fig
+
+
+@dataclass(frozen=True, slots=True)
+class DayAheadForecast:
+    """Forecast for the next UTC day and error on the last complete historical day."""
+
+    profile: LoadProfile
+    training_days: int
+    validation_day: date
+    validation_mae_kw: float
+
+
+def forecast_next_day(readings: Iterable[MeterReading], step_minutes: int) -> DayAheadForecast:
+    """Average power by UTC hour using up to seven complete days of history."""
+    if type(step_minutes) is not int or step_minutes <= 0 or 60 % step_minutes:
+        raise ValueError('Forecast needs an input step that divides one hour')
+    days: deque[tuple[date, tuple[float, ...]]] = deque(maxlen=8)
+    observed_day = None
+    step = timedelta(minutes=step_minutes)
+    per_hour = 60 // step_minutes
+    def utc_readings() -> Iterator[MeterReading]:
+        for reading in readings:
+            if reading.timestamp.utcoffset() is None:
+                raise ValueError('Forecast requires timezone-aware timestamps')
+            yield MeterReading(reading.timestamp.astimezone(timezone.utc), reading.power_kw)
+
+    for observed_day, readings_of_day in groupby(utc_readings(), lambda r: r.timestamp.date()):
+        midnight = datetime.combine(observed_day, time.min, timezone.utc)
+        points = list(readings_of_day)
+        if len(points) != 24 * per_hour or any(
+            point.timestamp != midnight + index * step for index, point in enumerate(points)
+        ):
+            continue
+        hourly = tuple(mean(p.power_kw for p in points[i:i + per_hour])
+                       for i in range(0, len(points), per_hour))
+        days.append((observed_day, hourly))
+    if len(days) < 2 or observed_day is None:
+        raise ValueError('Для прогнозу потрібні щонайменше дві повні доби історії (UTC).')
+
+    validation_day, actual = days.pop()
+    validation_prediction = tuple(map(mean, zip(*(powers for _, powers in days))))
+    mae = mean(abs(value - predicted) for value, predicted in zip(actual, validation_prediction))
+    days.append((validation_day, actual))
+    training = tuple(days)[-7:]
+    prediction = tuple(map(mean, zip(*(powers for _, powers in training))))
+    target = datetime.combine(observed_day + timedelta(days=1), time.min, timezone.utc)
+    profile = LoadProfile([target + timedelta(hours=i) for i in range(24)], prediction, 60)
+    return DayAheadForecast(profile, len(training), validation_day, mae)
+
+
 FRAME_COLUMNS = ('power_kw', 'energy_kwh', 'date', 'hour', 'day_of_week')
 
 
@@ -605,11 +684,15 @@ def battery_scenario_summary(battery_result: DispatchResult) -> DataFrame:
                             baseline_export - flows.grid_export_kwh],
         "final_soc_kwh": [0.0, final_soc, -final_soc],
         "restoration_cost_uah": [0.0, restoration, -restoration],
+        "export_revenue_uah": [battery_result.baseline_export_revenue_uah,
+                               battery_result.export_revenue_uah,
+                               battery_result.baseline_export_revenue_uah
+                               - battery_result.export_revenue_uah],
     }, index=pd.Index(["no_battery", "battery", "delta"], name="scenario"), dtype="float64")
     table.attrs["units"] = {
         column: "UAH" if column.endswith("_uah") else "kWh" for column in table.columns
     }
-    table.attrs["delta"] = "no_battery - battery; cost_uah includes the restoration adjustment"
+    table.attrs["delta"] = "no_battery - battery; cost_uah delta includes restoration and sales"
     return table
 
 
