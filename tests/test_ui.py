@@ -15,6 +15,12 @@ CSV = ROOT / 'data/demo/meter_15min.csv'
 CONFIG = ROOT / 'config/tariffs.json'
 
 
+def descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from descendants(child)
+
+
 class TestReportController(unittest.TestCase):
     def setUp(self) -> None:
         self.results: SimpleQueue[tuple[str, str]] = SimpleQueue()
@@ -74,10 +80,9 @@ class TestReportController(unittest.TestCase):
             self.assertEqual(cli.main(['gui']), 0)
         launch.assert_called_once_with()
 
-    def test_running_report_locks_inputs_until_its_result_is_shown(self) -> None:
+    def open_gui(self):
         try:
             import tkinter as tk
-            from tkinter import filedialog, ttk
         except ImportError as error:
             self.skipTest(str(error))
         try:
@@ -85,10 +90,15 @@ class TestReportController(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(str(error))
         self.addCleanup(root.destroy)
-        root.withdraw()
         with patch.object(tk, 'Tk', return_value=root), patch.object(root, 'mainloop'):
             ui.launch_app()
-        controls = [widget for widget in root.winfo_children()
+        return root
+
+    def test_running_report_locks_inputs_until_its_result_is_shown(self) -> None:
+        root = self.open_gui()
+        from tkinter import filedialog, ttk
+
+        controls = [widget for widget in descendants(root)
                     if isinstance(widget, (ttk.Entry, ttk.Combobox, ttk.Button))]
         csv_entry, config_entry = [widget for widget in controls if type(widget) is ttk.Entry][:2]
         config_picker = [widget for widget in controls if isinstance(widget, ttk.Button)
@@ -107,3 +117,54 @@ class TestReportController(unittest.TestCase):
             after.call_args.args[1]()
         self.assertTrue(all(widget.instate(['!disabled']) for widget in controls))
         self.assertTrue(config_entry.instate(['readonly']))
+
+    def test_switching_charts_replaces_canvas_and_keeps_controls_aligned(self) -> None:
+        root = self.open_gui()
+        from tkinter import Canvas, PanedWindow, Text, ttk
+
+        root.geometry('800x550')
+        root.update()
+        widgets = list(descendants(root))
+        buttons = {widget['text']: widget for widget in widgets
+                   if isinstance(widget, ttk.Button)}
+        output = next(widget for widget in widgets if isinstance(widget, Text))
+        split = next(widget for widget in widgets if isinstance(widget, PanedWindow))
+
+        def run(label):
+            with patch.object(ui, 'Thread') as worker, patch.object(root, 'after') as after:
+                buttons[label].invoke()
+                job = worker.call_args.kwargs
+                job['target'](*job['args'], **job.get('kwargs', {}))
+                after.call_args.args[1]()
+            root.update()
+            return [widget for widget in descendants(root) if isinstance(widget, Canvas)]
+
+        buttons['Відкрити демо'].invoke()
+        forecast, = run('Прогноз на добу')
+        self.assertIn('Прогноз на 2026-01-23', output.get('1.0', 'end'))
+        self.assertEqual(len(forecast.find_all()), 1)
+        original_width = forecast.winfo_width()
+        x, y = split.sash_coord(0)
+        y += 40
+        split.event_generate('<ButtonPress-1>', x=x + 3, y=y)
+        split.event_generate('<B1-Motion>', x=x - 57, y=y)
+        split.event_generate('<ButtonRelease-1>', x=x - 57, y=y)
+        root.update()
+        resized_width = forecast.winfo_width()
+        self.assertGreater(resized_width, original_width)
+
+        optimized, = run('Оптимізувати')
+        self.assertFalse(forecast.winfo_exists())
+        self.assertIn('Економія: 4.00 UAH', output.get('1.0', 'end'))
+        self.assertEqual(len(optimized.find_all()), 1)
+        self.assertEqual(optimized.winfo_width(), resized_width)
+        self.assertLessEqual(optimized.winfo_rootx() + optimized.winfo_width(),
+                             root.winfo_rootx() + root.winfo_width())
+
+        self.assertEqual(run('Порівняти тарифи'), [])
+        self.assertFalse(optimized.winfo_exists())
+        shortcuts = [buttons[label] for label in ('Відкрити демо', 'Порівняти тарифи',
+                                                  'Сонячна енергія', 'Прогноз на добу')]
+        self.assertEqual(len({button.winfo_rooty() for button in shortcuts}), 1)
+        widths = [button.winfo_width() for button in shortcuts]
+        self.assertLessEqual(max(widths) - min(widths), 1)
