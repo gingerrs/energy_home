@@ -1,7 +1,7 @@
 """Meter profiles, tariffs, devices and scheduled runs."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
@@ -151,8 +151,8 @@ class Tariff(ABC):
         return calculate_cost(profile, self).total_cost
 
     def to_dict(self) -> dict[str, object]:
-        """Serialize tariff entry matching tariffs.schema.json."""
-        raise NotImplementedError
+        """Serialize a tariff supported by the JSON registry."""
+        raise TariffValidationError(f'{type(self).__name__} has no JSON representation')
 
     @classmethod
     def from_dict(cls, tariff_id: str, data: Mapping[str, object]) -> 'Tariff':
@@ -197,7 +197,11 @@ def _check_id(value: object, what: str) -> str:
 def _check_positive(value: float, what: str,
                     allow_zero: bool = False) -> float:
     is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
-    if not is_number or not isfinite(value) or value < 0 \
+    try:
+        finite = is_number and isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite or value < 0 \
             or (value == 0 and not allow_zero):
         raise ValidationError(f'{what} must be a positive finite number')
     return float(value)
@@ -481,8 +485,20 @@ class House:
                  devices: list[Device] | None = None, *, synthetic: bool | None = None,
                  battery: BatterySpec | None = None, solar: SolarSystem | None = None) -> None:
         self.house_id = _check_id(house_id, 'House')
+        if not isinstance(meter, EnergyMeter):
+            raise ValidationError('House meter must be an EnergyMeter')
+        try:
+            members = list(devices) if devices is not None else []
+        except TypeError as error:
+            raise ValidationError('House devices must be an iterable of Device values') from error
+        if any(not isinstance(device, Device) for device in members):
+            raise ValidationError('House devices must contain Device values')
+        if battery is not None and not isinstance(battery, BatterySpec):
+            raise ValidationError('House battery must be a BatterySpec')
+        if solar is not None and not isinstance(solar, SolarSystem):
+            raise ValidationError('House solar system must be a SolarSystem')
         self.meter = meter
-        self.devices = list(devices or [])
+        self.devices = members
         self.battery, self.solar = battery, solar
         if synthetic is not None and type(synthetic) is not bool:
             raise ValidationError('House synthetic flag must be a boolean')
@@ -681,6 +697,31 @@ class AllowedWindow:
             raise ValidationError('Earliest start must not follow latest start')
 
 
+def _schedule_grid(period: tuple[datetime, datetime], step_minutes: int) -> tuple[datetime, int]:
+    """Validate a scheduling horizon and return its UTC start and elapsed minutes."""
+    _check_minutes(step_minutes, 'Step')
+    if not isinstance(period, (tuple, list)) or len(period) != 2 or any(
+            not isinstance(t, datetime) or t.utcoffset() is None for t in period):
+        raise ValidationError('Horizon requires two timezone-aware boundaries')
+    try:
+        start, end = (t.astimezone(timezone.utc) for t in period)
+    except OverflowError as error:
+        raise ValidationError('Horizon boundaries must be representable in UTC') from error
+    horizon, remainder = divmod(end - start, timedelta(minutes=1))
+    if horizon <= 0 or remainder or horizon % step_minutes:
+        raise ValidationError('Horizon must contain a positive whole number of steps')
+    return start, horizon
+
+
+def _check_windows(windows: Mapping[str, AllowedWindow], cycles: Container[str]) -> None:
+    """Check that each window belongs to a cyclic device."""
+    if not isinstance(windows, Mapping):
+        raise ValidationError('Windows must map device IDs to allowed windows')
+    for device_id, window in windows.items():
+        if device_id not in cycles or not isinstance(window, AllowedWindow):
+            raise ValidationError(f'Invalid allowed window for {device_id!r}')
+
+
 @dataclass(frozen=True)
 class ScheduledRun:
     """One device start in UTC and a positive duration in minutes."""
@@ -730,22 +771,10 @@ class Schedule:
                  period: tuple[datetime, datetime], step_minutes: int,
                  *, require_all: bool = True) -> None:
         """Validate the UTC grid, complete cycles, allowed starts and combined house load."""
-        _check_minutes(step_minutes, 'Step')
-        if not isinstance(period, (tuple, list)) or len(period) != 2 or any(
-                not isinstance(t, datetime) or t.utcoffset() is None for t in period):
-            raise ValidationError('Horizon requires two timezone-aware boundaries')
-        start, end = (t.astimezone(timezone.utc) for t in period)
+        start, horizon = _schedule_grid(period, step_minutes)
         minute = timedelta(minutes=1)
-        horizon, remainder = divmod(end - start, minute)
-        if horizon <= 0 or remainder or horizon % step_minutes:
-            raise ValidationError('Horizon must contain a positive whole number of steps')
-
         cycles = {d.device_id: d for d in house.devices if isinstance(d, CyclicDevice)}
-        if not isinstance(windows, Mapping):
-            raise ValidationError('Windows must map device IDs to allowed windows')
-        for device_id, window in windows.items():
-            if device_id not in cycles or not isinstance(window, AllowedWindow):
-                raise ValidationError(f'Invalid allowed window for {device_id!r}')
+        _check_windows(windows, cycles)
 
         scheduled: set[str] = set()
         starts: dict[int, list[str]] = {}
@@ -850,6 +879,10 @@ class OptimizationRequest:
     windows: Mapping[str, AllowedWindow] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
+        _schedule_grid(self.period, self.step_minutes)
+        devices = self.house.devices if isinstance(self.house, House) else ()
+        cycles = {d.device_id for d in devices if isinstance(d, CyclicDevice)}
+        _check_windows(self.windows, cycles)
         object.__setattr__(self, 'windows', MappingProxyType(dict(self.windows)))
 
 
